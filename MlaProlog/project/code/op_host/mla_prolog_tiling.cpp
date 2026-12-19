@@ -256,7 +256,7 @@ static ge::graphStatus MlaPrologTilingFunc(gert::TilingContext* context)
         } else {
             // a mixed launch needs a workspace pointer: with none (size 0) the kernel faults at its first
             // instruction (507057, "MTE accesses an invalid GM address"); 64 bytes are enough (measured 2026-12-18)
-            currentWorkspace[0] = d == 256 ? 2 * 1024 * 1024 : 512;
+            currentWorkspace[0] = d == 256 ? 1024 * 1024 : 512;
         }
         context->SetTilingKey(GET_TPL_TILING_KEY(MLAPROLOG_TPL_SCH_MODE_0));
         return ge::GRAPH_SUCCESS;
@@ -302,7 +302,7 @@ static ge::graphStatus MlaPrologTilingFunc(gert::TilingContext* context)
         tiling->wsNorm1Off = 0;
         tiling->wsMat4Off = 0;
         tiling->wsMat2Off = 0;
-        currentWorkspace[0] = (t < fxMinT && nHeads == 1 && d <= 128) ? 512 : 2 * 1024 * 1024;
+        currentWorkspace[0] = (t < fxMinT && nHeads == 1 && d <= 128) ? 512 : 1024 * 1024;
     }
     context->SetTilingKey(GET_TPL_TILING_KEY(MLAPROLOG_TPL_SCH_MODE_1));
     return ge::GRAPH_SUCCESS;

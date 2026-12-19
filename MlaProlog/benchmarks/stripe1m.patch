@@ -1,0 +1,86 @@
+diff --git a/project/code/op_kernel/mla_prolog.h b/project/code/op_kernel/mla_prolog.h
+index ee2214e..187675a 100644
+--- a/project/code/op_kernel/mla_prolog.h
++++ b/project/code/op_kernel/mla_prolog.h
+@@ -345,7 +345,15 @@ private:
+         DataCopyParams cp;
+         cp.blockLen = 4;
+         cp.srcStride = 0;
+-        pending_ = 16 * 512;
++        // Assign idle AIVs to disjoint row stripes of the same S2 column.
++        // Keep each stripe at its original row offset until KV has consumed Query.
++        const int32_t groups = static_cast<int32_t>(cols / CGB);
++        const int32_t workers = aivNum_ / groups;
++        const int32_t stripe = aivIdx_ / groups;
++        const int32_t s2Col = (aivIdx_ % groups) * CGB;
++        const int32_t height = ((batch < t_ ? batch : static_cast<int32_t>(t_)) + workers * 8 - 1)
++                               / (workers * 8) * 8;
++        const int32_t row = stripe * height;
+         for (int32_t start = 0; start < t_; start += batch) {
+             const int32_t rows = t_ - start < batch ? static_cast<int32_t>(t_) - start : batch;
+             if (col < hcq_) {
+@@ -358,9 +366,10 @@ private:
+                 RmsNormRow(queryGm_, r * hcq_, static_cast<int32_t>(hcq_), gammaCqGm_, epsCq_, queryGm_, r * hcq_);
+             }
+             SyncVectors();
+-            if (col < cols) {
+-                hold_ = rows;
+-                GemmSeq(queryGm_, 0, 0, hcq_, wUqQrGm_, col, cols, queryGm_, 0, col, cols, rows,
++            if (row < rows) {
++                hold_ = rows - row < height ? rows - row : height;
++                pending_ = 16 * 512 + (start + row) * CGB;
++                GemmSeq(queryGm_, row, 0, hcq_, wUqQrGm_, s2Col, cols, queryGm_, 0, s2Col, cols, hold_,
+                         static_cast<int32_t>(hcq_));
+             }
+             SyncVectors();
+@@ -382,9 +391,13 @@ private:
+         SyncVectors();
+         StageNorm2Rope2();
+         SyncVectors();
+-        if (col < cols) {
+-            cp.dstStride = static_cast<uint16_t>((cols - CGB) / 16);
+-            DataCopy(queryGm_[col], second, cp);
++        cp.dstStride = static_cast<uint16_t>((cols - CGB) / 16);
++        for (int32_t start = 0; start < t_; start += batch) {
++            const int32_t rows = t_ - start < batch ? static_cast<int32_t>(t_) - start : batch;
++            if (row < rows) {
++                cp.blockCount = static_cast<uint16_t>(rows - row < height ? rows - row : height);
++                DataCopy(queryGm_[(start + row) * cols + s2Col], second[(start + row) * CGB], cp);
++            }
+         }
+         SyncVectors();
+         hold_ = static_cast<int32_t>(t_);
+diff --git a/tests/test_cache_schedule.py b/tests/test_cache_schedule.py
+index 7cea089..74606a4 100644
+--- a/tests/test_cache_schedule.py
++++ b/tests/test_cache_schedule.py
+@@ -98,6 +98,29 @@ class CacheSchedule(unittest.TestCase):
+                         self.assertLess((95 * 32 + k + j) * 4, 12 * 1024)
+                         self.assertLess(((k + j) * w + w - 1) * 4, 16 * 1024)
+
++    def test_narrow_s2_stripes(self):
++        for heads in (1, 2, 3, 4):
++            for t in range(1, 65):
++                batch = t * heads // 3
++                if not batch:
++                    continue
++                for cores in (24, 32, 40, 48, 64):
++                    for d in (64, 128, 256):
++                        groups = heads * (d + 64) // 64
++                        workers = cores // groups
++                        step = workers * 8
++                        height = (min(t, batch) + step - 1) // step * 8
++                        for start in range(0, t, batch):
++                            rows = min(batch, t - start)
++                            visits = [0] * (rows * groups)
++                            for core in range(cores):
++                                stripe, col = divmod(core, groups)
++                                first = stripe * height
++                                for r in range(first, min(first + height, rows)):
++                                    visits[r * groups + col] += 1
++                            self.assertEqual(visits, [1] * (rows * groups))
++                            self.assertLessEqual(162 * 1024 + (start + rows) * 128, 170 * 1024)
++
+     def test_narrow_projection(self):
+         for heads in (1, 2, 4):
+             for t in range(1, 65):
