@@ -336,15 +336,15 @@ private:
 
     __aicore__ inline void StageRope1()
     {
-        const int64_t stride = nHeads_ * (d_ + dr_);
-        for (int64_t row = aivIdx_; row < t_; row += aivNum_) {
-            for (int64_t h = 0; h < nHeads_; ++h) {
-                RopeRow(wsMat2Gm_, row * stride + h * (d_ + dr_) + d_, row, queryRopeGm_, (row * nHeads_ + h) * dr_);
-            }
+        // Heads are independent. Distribute them even when there are fewer
+        // tokens than AIVs, keeping each output vector under a single owner.
+        for (int64_t i = aivIdx_; i < t_ * nHeads_; i += aivNum_) {
+            RopeRow(wsMat2Gm_, i * (d_ + dr_) + d_, i / nHeads_, queryRopeGm_, i * dr_);
         }
     }
 
-    // Tokens are assigned by cache slot so that tokens sharing a slot are written in token order (last one wins).
+    // Short inputs check later indices in UB and only process the last
+    // occurrence. Long inputs assign all writes for a slot to the same AIV.
     __aicore__ inline void StageNorm2Rope2()
     {
         if (t_ <= 0) {
@@ -356,9 +356,21 @@ private:
         DataCopyPad(cacheIdxUb, cacheIndexGm_, padP, padExt);
         PipeBarrier<PIPE_ALL>();
         const int64_t stride = splitKr_ ? hckv_ : hckv_ + dr_;
-        for (int64_t row = 0; row < t_; ++row) {
+        const bool shortInput = t_ <= 64;
+        for (int64_t row = shortInput ? aivIdx_ : 0; row < t_; row += shortInput ? aivNum_ : 1) {
             const int64_t dst = cacheIdxUb.GetValue(row);
-            if ((dst % aivNum_) != aivIdx_) {
+            if (shortInput) {
+                bool replaced = false;
+                for (int64_t next = row + 1; next < t_; ++next) {
+                    if (cacheIdxUb.GetValue(next) == dst) {
+                        replaced = true;
+                        break;
+                    }
+                }
+                if (replaced) {
+                    continue;
+                }
+            } else if ((dst % aivNum_) != aivIdx_) {
                 continue;
             }
             RmsNormRow(wsMat4Gm_, row * stride, static_cast<int32_t>(hckv_), gammaCkvGm_, epsCkv_, kvCacheOutGm_,

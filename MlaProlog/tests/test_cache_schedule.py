@@ -10,6 +10,18 @@ def blocks(t, limit=96):
 
 
 class CacheSchedule(unittest.TestCase):
+    def test_short_cache_last_writer(self):
+        rng = random.Random(67)
+        for t in range(1, 65):
+            for slots in ([1] * t, list(range(t)), [i % 4 for i in range(t)],
+                          [rng.randrange(32) for _ in range(t)]):
+                expected = {slot: i for i, slot in enumerate(slots)}
+                for cores in (2, 24, 40, 48):
+                    writes = [(slots[r], r) for core in range(cores)
+                              for r in range(core, t, cores) if slots[r] not in slots[r + 1:]]
+                    self.assertEqual(len(writes), len(expected))
+                    self.assertEqual(dict(writes), expected)
+
     def test_packed_offsets(self):
         for lanes in (16, 32, 64, 128, 192, 256):
             steps = 32 if lanes <= 32 else (16 if lanes == 64 else (8 if lanes == 128 else 4))
