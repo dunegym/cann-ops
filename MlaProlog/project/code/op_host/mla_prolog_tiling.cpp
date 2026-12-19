@@ -312,9 +312,6 @@ static ge::graphStatus MlaPrologTilingFunc(gert::TilingContext* context)
             // Each AIV owns one 64-column tile. Sixteen strip rings use
             // Query and the seventeenth uses the start of Query RoPE.
             tiling->cubeFront = 1;
-            tiling->usedAic = 17;
-            tiling->usedAiv = 34;
-            context->SetBlockDim(17);
             tiling->fxInWs = 0;
             tiling->sysWsBytes = 0;
             tiling->ringSplit = 16;

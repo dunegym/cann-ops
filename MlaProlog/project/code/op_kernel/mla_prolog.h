@@ -1237,7 +1237,7 @@ constexpr int32_t RCK = 32;                     // k rows per rescan chunk on th
 constexpr int32_t RMAX = 96;                    // rows per tile at most (bf16 image in UB)
 constexpr int32_t SUBW_MAX = 128;               // columns per sub-tile at most
 constexpr int32_t L0C_SLOT_BYTES = 64 * 1024;     // one tile result: 96 rows x 128 columns of fp32 at most
-constexpr int32_t L1_SLOT = 16 * 1024;          // bf16: 128 x 64 or 64 x 128
+constexpr int32_t L1_SLOT = 32 * 1024;          // bf16: up to 128 x 128
 constexpr int32_t CO_SLOTS = 2;                 // sub-tiles per super-tile at most (L0A / L0B are double-buffered)
 constexpr int32_t PANEL_Q = 1024;
 constexpr int32_t SB = 1024;                    // elements per band-test block
@@ -1565,7 +1565,7 @@ public:
         }
         countOnly_ = true;
         if (cubeFront_) {
-            stripCount_ = (core_ == 16 ? 1 : 2) * (64 / strip1_);
+            stripCount_ = core_ > 16 ? 0 : (core_ == 16 ? 1 : 2) * (64 / strip1_);
         } else if (!noWalk_) {
             StageMat1Aic();
             StageMat4Aic();
@@ -1641,7 +1641,7 @@ private:
         const int32_t mPad = (mCur + 15) & ~15;
         const int32_t m1 = mPad >> 4;
         const int32_t n1 = wSub >> 4;
-        const int32_t kTile = (mPad <= 64 && wSub <= 64) ? 128 : 64;   // mPad * kTile and kTile * wSub fit a slot
+        const int32_t kTile = cubeFront_ && wSub > 64 ? 64 : 128;   // mPad * kTile and kTile * wSub fit a slot
 
         LocalTensor<float> l0c = qCO1_.AllocTensor<float>();
         for (int32_t k0 = 0; k0 < kTotal; k0 += kTile) {
@@ -3487,6 +3487,7 @@ private:
     __aicore__ inline void SetRing(int32_t core)
     {
         const int64_t block = static_cast<int64_t>(ringDepth_) * ringStride_;
+        if (cubeFront_ && core > 16) return;
         GM_ADDR base = core < ringSplit_ ? (ringA_ + static_cast<int64_t>(core) * block)
                                           : (ringB_ + static_cast<int64_t>(core - ringSplit_) * block);
         ringF_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(base));
