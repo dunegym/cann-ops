@@ -117,8 +117,8 @@ class CacheSchedule(unittest.TestCase):
 
     def test_replay_offsets(self):
         for groups in range(1, 5):
-            steps = 4 // groups
-            self.assertLessEqual(steps * groups * 64 * 4, 1024)
+            steps = 8 // groups
+            self.assertLessEqual(steps * groups * 64 * 4, 2048)
             for w in (64, 96, 128):
                 for k in range(0, 32, steps):
                     for j in range(steps):

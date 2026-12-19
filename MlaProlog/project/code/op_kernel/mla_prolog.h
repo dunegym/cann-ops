@@ -1092,8 +1092,12 @@ constexpr int32_t W_BF = 44 * 1024;             // bf16 strip [RMAX][32]
 constexpr int32_t W_MASK = 70 * 1024;           // band mask of a strip (RMAX * 32 / 8 = 384 bytes)
 constexpr int32_t W_SUM = 71 * 1024;             // chunk sums of a tile (RMAX floats)
 constexpr int32_t W_LANES = 60 * 1024;          // lane rows / columns (uint32), LANES_CAP each
-constexpr int32_t W_OFFA = 62 * 1024;           // gather offsets of the groups, 64 each
-constexpr int32_t W_OFFB = 63 * 1024;
+constexpr int32_t W_OFFA = 56 * 1024;           // gather offsets of the groups, 64 each
+constexpr int32_t W_OFFB = 58 * 1024;
+// FP32 replay owns two 2 KiB gather buffers, disjoint from the sums.
+// The BF16 path uses its own layout in this range.
+constexpr int32_t W_BATCH_A = 62 * 1024;
+constexpr int32_t W_BATCH_B = 64 * 1024;
 constexpr int32_t W_GA = 64 * 1024;             // gathered bf16 a / b of the groups (64 each)
 constexpr int32_t W_GB = 64 * 1024 + 512;
 constexpr int32_t W_FA = 65 * 1024;             // fp32 a / b of the groups
@@ -2310,9 +2314,9 @@ private:
                                          const GlobalTensor<bfloat16_t>& bGm, int64_t bBase, int64_t lda, int64_t ldb,
                                          int32_t mCur, int32_t w, int32_t kTotal)
     {
-        // Use the spare offset slots to gather four consecutive K steps
-        // together for a single group, or two steps for two groups.
-        constexpr int32_t steps = G == 1 ? 4 : (G == 2 ? 2 : 1);
+        // Fit up to eight 64-lane repeats in one gather without crossing
+        // the 32-element chunk boundary.
+        constexpr int32_t steps = G == 1 ? 8 : (G == 2 ? 4 : 2);
         constexpr int32_t lanes = G * 64;
         for (int32_t j = 1; j < steps; ++j) {
             Adds(Wu(W_OFFA + j * lanes * 4).ReinterpretCast<int32_t>(),
@@ -2361,12 +2365,12 @@ private:
             // 32-element chunks, so the folded sum never splits a gather.
             {
                 for (int32_t kk = 0; kk < kCur; kk += steps) {
-                    Gather(Wf(W_FA), af, Wu(W_OFFA), static_cast<uint32_t>(kk * 4), steps * lanes);
-                    Gather(Wf(W_FB), bf, Wu(W_OFFB), static_cast<uint32_t>(kk * w * 4), steps * lanes);
+                    Gather(Wf(W_BATCH_A), af, Wu(W_OFFA), static_cast<uint32_t>(kk * 4), steps * lanes);
+                    Gather(Wf(W_BATCH_B), bf, Wu(W_OFFB), static_cast<uint32_t>(kk * w * 4), steps * lanes);
                     PipeBarrier<PIPE_V>();
                     #pragma unroll
                     for (int32_t j = 0; j < steps; ++j) {
-                        MulAddDst(Wf(W_S), Wf(W_FA)[j * lanes], Wf(W_FB)[j * lanes], lanes);
+                        MulAddDst(Wf(W_S), Wf(W_BATCH_A)[j * lanes], Wf(W_BATCH_B)[j * lanes], lanes);
                         PipeBarrier<PIPE_V>();
                     }
                 }
