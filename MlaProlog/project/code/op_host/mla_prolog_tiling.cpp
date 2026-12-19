@@ -104,7 +104,7 @@ static ge::graphStatus MlaPrologTilingFunc(gert::TilingContext* context)
     }
     if (fast) {
         // A shorter row tile leaves room for the strip ring on small inputs.
-        const int64_t rowsMax = t <= 96 && d <= 128 && nHeads >= 8 ? 32 : 96;
+        const int64_t rowsMax = t <= 96 && d <= 128 && nHeads >= 8 ? 32 : (d == 256 && t <= 512 ? 64 : 96);
         const int64_t nR = (t + rowsMax - 1) / rowsMax;
         // a multiple of 8 rows per block: the chunk sums of a tile go to GM as one 32-byte aligned run
         const int64_t rowsPer = ((t + nR - 1) / nR + 7) / 8 * 8;
@@ -152,12 +152,27 @@ static ge::graphStatus MlaPrologTilingFunc(gert::TilingContext* context)
         const int64_t offBm = offSum4 + szSum4;
         const int64_t offFlags = offBm + szBm;
         const int64_t offRing = offFlags + szFlags;
-        const int64_t offRing2 = offRing;
-        const int32_t ringSplit = static_cast<int32_t>(usedAic);
-        const int64_t depthFit = (t * nHeads * hckv * 2 - offRing) / (usedAic * ringStride);
-        const bool zero = d <= 128 && hckv == 512 && dr == 64 && nHeads < 128 && depthFit >= 1;
-        const int64_t ringDepth = zero && depthFit < ringDepthWant ? depthFit : ringDepthWant;
-        const int64_t arenaBytes = offRing + CeilAlign<int64_t>(usedAic * ringDepth * ringStride, 512);
+        // The global RoPE pass starts only after all strips are consumed.
+        // Assign complete per-core rings to either query or query_rope.
+        const int64_t offRing2 = 0;
+        const int64_t available = t * nHeads * hckv * 2 - offRing;
+        const int64_t ropeBytes = t * nHeads * dr * 2;
+        int64_t ringDepth = ringDepthWant;
+        int32_t ringSplit = static_cast<int32_t>(usedAic);
+        bool zero = false;
+        if (available >= 0 && d <= 256 && hckv == 512 && dr == 64 && nHeads < 128) {
+            for (int64_t depth = ringDepthWant; depth >= (d == 256 ? 4 : 1); --depth) {
+                const int64_t block = depth * ringStride;
+                const int64_t inQuery = std::min(available / block, usedAic);
+                if ((usedAic - inQuery) * block <= ropeBytes) {
+                    ringSplit = static_cast<int32_t>(inQuery);
+                    ringDepth = depth;
+                    zero = true;
+                    break;
+                }
+            }
+        }
+        const int64_t arenaBytes = offRing + CeilAlign<int64_t>(ringSplit * ringDepth * ringStride, 512);
         const int32_t segFlags = 0, segBm = 0, segS1 = 0, segS24 = 0, segSum1 = 0, segSum4 = 0;
         tiling->fxInWs = static_cast<int32_t>(zero ? 0 : 1);
         tiling->fxOff = 0;   // probe: byte offset of the arena inside the user workspace
@@ -241,7 +256,7 @@ static ge::graphStatus MlaPrologTilingFunc(gert::TilingContext* context)
         } else {
             // a mixed launch needs a workspace pointer: with none (size 0) the kernel faults at its first
             // instruction (507057, "MTE accesses an invalid GM address"); 64 bytes are enough (measured 2026-12-18)
-            currentWorkspace[0] = static_cast<size_t>(512);
+            currentWorkspace[0] = d == 256 ? 2 * 1024 * 1024 : 512;
         }
         context->SetTilingKey(GET_TPL_TILING_KEY(MLAPROLOG_TPL_SCH_MODE_0));
         return ge::GRAPH_SUCCESS;
@@ -278,6 +293,16 @@ static ge::graphStatus MlaPrologTilingFunc(gert::TilingContext* context)
         tiling->wsMat4Off = t * hcq * 2;
         tiling->wsMat2Off = t * hcq * 2;
         currentWorkspace[0] = 512;
+    }
+    // For narrow outputs, stage 64-column slices in each vector core.
+    // At least one complete S1 row must fit in Query.
+    if (tiling->wsMat1Off != 0 && t > 0 && t < 48 && t * rowWidth >= hcq &&
+        aivs >= 24 && nHeads <= 4 && hckv == 512 && dr == 64 && hcq == 1536 && d <= 256) {
+        tiling->wsMat1Off = 0;
+        tiling->wsNorm1Off = 0;
+        tiling->wsMat4Off = 0;
+        tiling->wsMat2Off = 0;
+        currentWorkspace[0] = (nHeads == 1 && d <= 128) ? 512 : 2 * 1024 * 1024;
     }
     context->SetTilingKey(GET_TPL_TILING_KEY(MLAPROLOG_TPL_SCH_MODE_1));
     return ge::GRAPH_SUCCESS;

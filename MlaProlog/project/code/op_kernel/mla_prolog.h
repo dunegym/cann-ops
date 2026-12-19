@@ -177,7 +177,8 @@ public:
         queryRopeGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(query_rope));
         kvCacheOutGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(kv_cache_updated));
         krCacheOutGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(kr_cache_updated));
-        splitKr_ = reuse_ && nHeads_ == 4;
+        narrow_ = reuse_ && tiling->wsMat2Off == 0;
+        splitKr_ = narrow_ || (reuse_ && nHeads_ == 4);
         if (reuse_) {
             const int64_t width = nHeads_ * hckv_;
             hold_ = static_cast<int32_t>((t_ * (hcq_ + nHeads_ * (d_ + dr_)) + width - 1) / width);
@@ -200,6 +201,10 @@ public:
             return;
         }
         CopyCache();
+        if (narrow_) {
+            NarrowProjection();
+            return;
+        }
         StageMatmul1And4();
         SyncVectors();
         StageNorm1();
@@ -322,6 +327,69 @@ private:
                 RopeRow(wsMat4Gm_, row * stride + hckv_, row, krCacheOutGm_, dst * dr_);
             }
         }
+    }
+
+    // [146,158) KiB holds up to two S1/S4 tiles. [160,166) holds
+    // the S2 slice accumulated across batches. All three fit for T<48.
+    __aicore__ inline void NarrowProjection()
+    {
+        defer_ = true;
+        hold_ = static_cast<int32_t>(t_);
+        StageMatmul1And4();
+        SyncVectors();
+        LocalTensor<bfloat16_t> first = ubBuf_.Get<bfloat16_t>()[146 * 512];
+        LocalTensor<bfloat16_t> second = ubBuf_.Get<bfloat16_t>()[160 * 512];
+        const int32_t batch = static_cast<int32_t>(t_ * nHeads_ / 3);
+        const int64_t cols = nHeads_ * (d_ + dr_);
+        const int32_t col = aivIdx_ * CGB;
+        DataCopyParams cp;
+        cp.blockLen = 4;
+        cp.srcStride = 0;
+        pending_ = 14 * 512;
+        for (int32_t start = 0; start < t_; start += batch) {
+            const int32_t rows = t_ - start < batch ? static_cast<int32_t>(t_) - start : batch;
+            if (col < hcq_) {
+                cp.blockCount = static_cast<uint16_t>(rows);
+                cp.dstStride = static_cast<uint16_t>((hcq_ - CGB) / 16);
+                DataCopy(queryGm_[col], first[start * CGB], cp);
+            }
+            SyncVectors();
+            for (int32_t r = aivIdx_; r < rows; r += aivNum_) {
+                RmsNormRow(queryGm_, r * hcq_, static_cast<int32_t>(hcq_), gammaCqGm_, epsCq_, queryGm_, r * hcq_);
+            }
+            SyncVectors();
+            if (col < cols) {
+                hold_ = rows;
+                GemmSeq(queryGm_, 0, 0, hcq_, wUqQrGm_, col, cols, queryGm_, 0, col, cols, rows,
+                        static_cast<int32_t>(hcq_));
+            }
+            SyncVectors();
+        }
+        // Publish the KV projection only after the last S1 consumer is done.
+        cp.blockCount = static_cast<uint16_t>(t_);
+        cp.dstStride = static_cast<uint16_t>((hckv_ - CGB) / 16);
+        for (int32_t g = aivIdx_; g < 33; g += aivNum_) {
+            if (g < 24) {
+                continue;
+            }
+            const int32_t off = (g / aivNum_) * static_cast<int32_t>(t_) * CGB;
+            if (g == 32) {
+                DataCopy(queryRopeGm_[t_ * (nHeads_ - 1) * dr_], first[off], static_cast<int32_t>(t_) * CGB);
+            } else {
+                DataCopy(queryGm_[(g - 24) * CGB], first[off], cp);
+            }
+        }
+        SyncVectors();
+        StageNorm2Rope2();
+        SyncVectors();
+        if (col < cols) {
+            cp.dstStride = static_cast<uint16_t>((cols - CGB) / 16);
+            DataCopy(queryGm_[col], second, cp);
+        }
+        SyncVectors();
+        hold_ = static_cast<int32_t>(t_);
+        pending_ = 0;
+        FinishInOutput();
     }
 
     // With hardware synchronization all of query_rope is available to RoPE.
@@ -827,6 +895,7 @@ private:
         PipeBarrier<PIPE_ALL>();
     }
 
+    bool narrow_ = false;
     bool reuse_ = false;
     bool splitKr_ = false;
     int32_t hold_ = 0;
@@ -1239,6 +1308,9 @@ public:
                 return;
             }
             pipe_.InitBuffer(qA1_, 2, L1_SLOT);
+            if (expand_ && d_ == 256) {
+                pipe_.InitBuffer(qHead_, 1, RMAX * 256 * 2);
+            }
             pipe_.InitBuffer(qB1_, CO_SLOTS, L1_SLOT);
             pipe_.InitBuffer(qA2_, 2, L1_SLOT);
             pipe_.InitBuffer(qB2_, CO_SLOTS, L1_SLOT);
@@ -1339,18 +1411,21 @@ private:
             const int32_t k1 = kCur >> 4;
 
             // GM -> L1 (Nd2Nz)
-            LocalTensor<bfloat16_t> l1a = qA1_.AllocTensor<bfloat16_t>();
-            Nd2NzParams pA;
-            pA.ndNum = 1;
-            pA.nValue = static_cast<uint16_t>(mCur);
-            pA.dValue = static_cast<uint16_t>(kCur);
-            pA.srcNdMatrixStride = 0;
-            pA.srcDValue = static_cast<uint16_t>(lda);
-            pA.dstNzC0Stride = static_cast<uint16_t>(mPad);
-            pA.dstNzNStride = 1;
-            pA.dstNzMatrixStride = 0;
-            DataCopy(l1a, aGm[aBase + k0], pA);
-            qA1_.EnQue(l1a);
+            const bool cached = expand_ && queryOffset >= 0 && d_ == 256;
+            if (!cached) {
+                LocalTensor<bfloat16_t> l1a = qA1_.AllocTensor<bfloat16_t>();
+                Nd2NzParams pA;
+                pA.ndNum = 1;
+                pA.nValue = static_cast<uint16_t>(mCur);
+                pA.dValue = static_cast<uint16_t>(kCur);
+                pA.srcNdMatrixStride = 0;
+                pA.srcDValue = static_cast<uint16_t>(lda);
+                pA.dstNzC0Stride = static_cast<uint16_t>(mPad);
+                pA.dstNzNStride = 1;
+                pA.dstNzMatrixStride = 0;
+                DataCopy(l1a, aGm[aBase + k0], pA);
+                qA1_.EnQue(l1a);
+            }
 
             LocalTensor<bfloat16_t> l1b = qB1_.AllocTensor<bfloat16_t>();
             Nd2NzParams pB;
@@ -1366,7 +1441,7 @@ private:
             qB1_.EnQue(l1b);
 
             // L1 -> L0A (zZ: [m1, k1, 16(M), 16(K)])
-            LocalTensor<bfloat16_t> l1aR = qA1_.DeQue<bfloat16_t>();
+            LocalTensor<bfloat16_t> l1aR = cached ? cachedHead_[k0 * mPad] : qA1_.DeQue<bfloat16_t>();
             LocalTensor<bfloat16_t> l0a = qA2_.AllocTensor<bfloat16_t>();
             LoadData2DParams lpA;
             lpA.startIndex = 0;
@@ -1379,7 +1454,7 @@ private:
                 LoadData(l0a[mi * k1 * FRAC], l1aR[mi * FRAC], lpA);
             }
             qA2_.EnQue(l0a);
-            qA1_.FreeTensor(l1aR);
+            if (!cached) { qA1_.FreeTensor(l1aR); }
 
             // L1 -> L0B (nZ: [k1, n1, 16(N), 16(K)])
             LocalTensor<bfloat16_t> l1bR = qB1_.DeQue<bfloat16_t>();
@@ -1754,9 +1829,26 @@ private:
                 const int64_t row0 = static_cast<int64_t>(task / nHeads_) * rowsPer_;
                 const int32_t mCur = RowCount(row0);
                 const int64_t base = row0 * pitch + h * hckv_;
+                // The full 256-column input must survive all four FIX stores.
+                if (d_ == 256) {
+                    LocalTensor<bfloat16_t> head = qHead_.AllocTensor<bfloat16_t>();
+                    Nd2NzParams copy{};
+                    copy.ndNum = 1;
+                    copy.nValue = static_cast<uint16_t>(mCur);
+                    copy.dValue = 256;
+                    copy.srcDValue = static_cast<uint16_t>(pitch);
+                    copy.dstNzC0Stride = static_cast<uint16_t>((mCur + 15) & ~15);
+                    copy.dstNzNStride = 1;
+                    DataCopy(head, queryGm_[base], copy);
+                    qHead_.EnQue(head);
+                    cachedHead_ = qHead_.DeQue<bfloat16_t>();
+                }
                 for (int32_t c = 384; c >= 0; c -= 128) {
                     CubeTile(queryGm_, base, pitch, wUkGm_, h * d_ * hckv_ + c, hckv_,
                              mCur, 128, static_cast<int32_t>(d_), strip3_, base + c);
+                }
+                if (d_ == 256) {
+                    qHead_.FreeTensor(cachedHead_);
                 }
             }
         }
@@ -3235,7 +3327,7 @@ private:
         const int64_t cols = d_ + dr_;
         LocalTensor<bfloat16_t> tmp = Ub()[OFF_WORK].ReinterpretCast<bfloat16_t>();
         int64_t end = t_ * nHeads_;
-        while (end > 1) {
+        while (end > 64) {
             const int64_t begin = (end * cols + hckv_ - 1) / hckv_;
             const int64_t per = (end - begin + aivNum_ - 1) / aivNum_;
             const int64_t first = begin + aivIdx_ * per;
@@ -3260,6 +3352,21 @@ private:
             SyncVectors();
             end = begin;
         }
+        // Finish the entire overlapping prefix in one UB transfer. The
+        // 256-wide case otherwise stalls when ceil(2 * 320 / 512) == 2.
+        if (aivIdx_ == 0 && end > 1) {
+            DataCopyParams cp;
+            cp.blockCount = static_cast<uint16_t>(end);
+            cp.blockLen = static_cast<uint16_t>(d_ / 16);
+            cp.srcStride = static_cast<uint16_t>(dr_ / 16);
+            cp.dstStride = 0;
+            DataCopy(tmp, queryGm_, cp);
+            PipeBarrier<PIPE_ALL>();
+            cp.srcStride = 0;
+            cp.dstStride = static_cast<uint16_t>((hckv_ - d_) / 16);
+            DataCopy(queryGm_, tmp, cp);
+        }
+        SyncVectors();
         SignalCross(0x2, F_S2);
     }
 
@@ -3594,6 +3701,8 @@ private:
     }
 
     TPipe pipe_;
+    TQue<TPosition::A1, 1> qHead_;
+    LocalTensor<bfloat16_t> cachedHead_;
     TQue<TPosition::A1, 2> qA1_;
     TQue<TPosition::B1, CO_SLOTS> qB1_;
     TQue<TPosition::A2, 2> qA2_;

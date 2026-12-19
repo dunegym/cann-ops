@@ -98,13 +98,73 @@ class CacheSchedule(unittest.TestCase):
                         self.assertLess((95 * 32 + k + j) * 4, 12 * 1024)
                         self.assertLess(((k + j) * w + w - 1) * 4, 16 * 1024)
 
+    def test_narrow_projection(self):
+        for heads in (1, 2, 4):
+            for t in range(1, 48):
+                capacity = t * heads * 512
+                if capacity < 1536:
+                    continue
+                batch = capacity // 1536
+                covered = []
+                for start in range(0, t, batch):
+                    rows = min(batch, t - start)
+                    self.assertLessEqual(rows * 1536, capacity)
+                    covered.extend(range(start, start + rows))
+                self.assertEqual(covered, list(range(t)))
+                for cores in (24, 32, 40, 48):
+                    for core in range(cores):
+                        groups = list(range(core, 33, cores))
+                        self.assertLessEqual(146 * 1024 + len(groups) * t * 128, 160 * 1024)
+                        self.assertLessEqual(160 * 1024 + t * 128, 176 * 1024 - 512)
+                        for i, group in enumerate(groups):
+                            self.assertEqual(i, group // cores)
+                        self.assertLessEqual(len(range(core, heads * 8, cores)), 2)
+                for d in (64, 128, 256):
+                    self.assertLessEqual(heads * (d + 64) // 64, 24)
+                    self.assertLessEqual(heads * (d + 64) * t, capacity)
+
+    def test_split_rings(self):
+        # Independent oracle: enumerate all core splits for each depth.
+        for cores in (20, 24):
+            for block in (32 * 128, 96 * 128):
+                for query_slots in (0, 1, cores - 1, cores, cores * 6):
+                    for rope_slots in (0, 1, cores - 1, cores, cores * 6):
+                        for delta in (-1, 0, 1):
+                            free = query_slots * block + delta
+                            rope = rope_slots * block
+                            actual = None
+                            for depth in range(6, 0, -1):
+                                size = depth * block
+                                split = min(free // size, cores)
+                                if split >= 0 and (cores - split) * size <= rope:
+                                    actual = (depth, split)
+                                    break
+                            expected = max(((d, k) for d in range(1, 7)
+                                            for k in range(cores + 1)
+                                            if k * d * block <= free
+                                            and (cores - k) * d * block <= rope), default=None)
+                            self.assertEqual(actual, expected)
+
+    def test_overlapping_prefix(self):
+        for d in (64, 128, 256):
+            for count in range(1, 65):
+                data = bytearray(count * 512)
+                for i in range(count):
+                    start = i * (d + 64)
+                    data[start:start + d] = bytes([i + 1]) * d
+                packed = [data[i * (d + 64):i * (d + 64) + d] for i in range(count)]
+                for i, row in enumerate(packed):
+                    data[i * 512:i * 512 + d] = row
+                for i in range(count):
+                    self.assertEqual(data[i * 512:i * 512 + d], bytes([i + 1]) * d)
+
     def test_expansion_waves(self):
-        for d in (64, 128):
+        for d in (64, 128, 256):
             for n in (1, 2, 4, 8, 16, 32, 64):
-                for t in (64, 65, 95, 96, 127, 1024, 4096):
+                for t in (48, 63, 64, 65, 95, 96, 127, 1024, 4096):
                     end = t * n
                     moved = 0
-                    while end > 1:
+                    while end > 64:
                         begin = (end * (d + 64) + 511) // 512
                         self.assertLess(begin, end)
                         self.assertGreaterEqual(begin * 512, end * (d + 64))
@@ -116,12 +176,22 @@ class CacheSchedule(unittest.TestCase):
                                 stop = min(start + per, end)
                                 for i in range(start, stop, 128):
                                     count = min(stop - i, 128)
-                                    self.assertLessEqual(count * d * 2, 32 * 1024)
+                                    self.assertLessEqual(count * d * 2, 72 * 1024)
                                     covered += count
                             self.assertEqual(covered, end - begin)
                         moved += end - begin
                         end = begin
-                    self.assertEqual(moved, t * n - 1)
+                    self.assertLessEqual(end * d * 2, 32 * 1024)
+                    self.assertEqual(moved + end, t * n)
+
+    def test_cached_head_slices(self):
+        for rows in range(1, 97):
+            padded = (rows + 15) // 16 * 16
+            slices = [range(k * padded, (k + 64) * padded) for k in range(0, 256, 64)]
+            self.assertLessEqual(slices[-1].stop * 2, 48 * 1024)
+            self.assertEqual(sum(map(len, slices)), padded * 256)
+            for left, right in zip(slices, slices[1:]):
+                self.assertEqual(left.stop, right.start)
 
     def test_contiguous_copy(self):
         for cores in (2, 40, 48, 64):
