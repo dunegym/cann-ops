@@ -127,6 +127,11 @@ static ge::graphStatus MlaPrologTilingFunc(gert::TilingContext* context)
                 break;
             }
         }
+        // Expose the 64-column RoPE tail as its own task so a single
+        // core need not replay both the last KV tile and the tail.
+        if (hckv == 512 && dr == 64 && nR * 5 <= usedAic) {
+            c4Blocks = 5;
+        }
         const int64_t l0cElems = 128 * 1024 / 4;
         const int64_t cap1 = l0cElems / (mPadMax * 96);
         int64_t nSub1 = 3 < cap1 ? 3 : cap1;

@@ -10,6 +10,17 @@ def blocks(t, limit=96):
 
 
 class CacheSchedule(unittest.TestCase):
+    def test_kv_tail_schedule(self):
+        for cores in (16, 20, 24, 32):
+            for blocks in range(1, cores // 5 + 1):
+                tiles = [[] for _ in range(blocks)]
+                for core in range(cores):
+                    for task in range(core, blocks * 5, cores):
+                        row, col = divmod(task, 5)
+                        tiles[row].extend(range(col * 128, min((col + 1) * 128, 576)))
+                for row in tiles:
+                    self.assertEqual(sorted(row), list(range(576)))
+
     def test_strided_broadcast(self):
         for rows in range(1, 17):
             depth = 64
@@ -117,8 +128,8 @@ class CacheSchedule(unittest.TestCase):
 
     def test_replay_offsets(self):
         for groups in range(1, 5):
-            steps = 8 // groups
-            self.assertLessEqual(steps * groups * 64 * 4, 2048)
+            steps = 16 if groups == 1 else (8 if groups == 2 else 4)
+            self.assertLessEqual(steps * groups * 64 * 4, 4096)
             for w in (64, 96, 128):
                 for k in range(0, 32, steps):
                     for j in range(steps):

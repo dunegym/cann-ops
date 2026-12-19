@@ -655,6 +655,8 @@ private:
             const LocalTensor<float>& xf = (cur == 0) ? xf0 : xf1;
             Cast(wf, wb, RoundMode::CAST_NONE, depth * CGB);
             Cast(xf, xb, RoundMode::CAST_NONE, rows * depth);
+            // The DMA buffers are dead as soon as both casts are issued.
+            SetFlag<HardEvent::V_MTE2>(static_cast<event_t>(EVENT_ID0 + cur));
             PipeBarrier<PIPE_V>();
             if (strided) {
                 for (int32_t r = 0; r < rows; ++r) {
@@ -664,7 +666,6 @@ private:
                 Gather(xT, xf, idx, 0, rpad * depth);
             }
             PipeBarrier<PIPE_V>();
-            SetFlag<HardEvent::V_MTE2>(static_cast<event_t>(EVENT_ID0 + cur));
             // K is 7168, 1536 or D (64/128/256). Panel sizes are 1024,
             // 768 or D respectively, so every boundary is a depth multiple.
             if (ci * depth == panelEnd) {
@@ -684,6 +685,14 @@ private:
             }
             if (rows == 4) {
                 AccumulateShort<4>(pan, wf, xbc, depth, mp);
+                continue;
+            }
+            if (rows == 8) {
+                AccumulateShort<8>(pan, wf, xbc, depth, mp);
+                continue;
+            }
+            if (rows == 16) {
+                AccumulateShort<16>(pan, wf, xbc, depth, mp);
                 continue;
             }
             // Eight consecutive K rows share one broadcast. At most 64 repeats.
@@ -1093,11 +1102,11 @@ constexpr int32_t W_MASK = 70 * 1024;           // band mask of a strip (RMAX * 
 constexpr int32_t W_SUM = 71 * 1024;             // chunk sums of a tile (RMAX floats)
 constexpr int32_t W_LANES = 60 * 1024;          // lane rows / columns (uint32), LANES_CAP each
 constexpr int32_t W_OFFA = 56 * 1024;           // gather offsets of the groups, 64 each
-constexpr int32_t W_OFFB = 58 * 1024;
-// FP32 replay owns two 2 KiB gather buffers, disjoint from the sums.
+constexpr int32_t W_OFFB = 62 * 1024;
+// FP32 replay owns two 4 KiB gather buffers, disjoint from the sums.
 // The BF16 path uses its own layout in this range.
-constexpr int32_t W_BATCH_A = 62 * 1024;
-constexpr int32_t W_BATCH_B = 64 * 1024;
+constexpr int32_t W_BATCH_A = 44 * 1024;
+constexpr int32_t W_BATCH_B = 48 * 1024;
 constexpr int32_t W_GA = 64 * 1024;             // gathered bf16 a / b of the groups (64 each)
 constexpr int32_t W_GB = 64 * 1024 + 512;
 constexpr int32_t W_FA = 65 * 1024;             // fp32 a / b of the groups
@@ -1112,9 +1121,8 @@ constexpr int32_t W_B0 = 24 * 1024;             // [CK][128] bf16 B chunks (doub
 constexpr int32_t W_B1 = 40 * 1024;
 constexpr int32_t W_AB = 0;                     // fp32 path: bf16 A chunk [RMAX][RCK] (single buffer, 6 KB)
 constexpr int32_t W_BB = 6 * 1024;              // bf16 B chunk [RCK][128] (single buffer, 8 KB)
-constexpr int32_t W_AF0 = 14 * 1024;            // fp32 A chunks [RMAX][RCK] (double buffer, 12 KB each)
-constexpr int32_t W_AF1 = 26 * 1024;
-constexpr int32_t W_BF32 = 38 * 1024;            // fp32 B chunk [RCK][128] (single buffer, 16 KB)
+constexpr int32_t W_AF0 = 14 * 1024;            // fp32 A chunks [RMAX][RCK] (single buffer, 12 KB)
+constexpr int32_t W_BF32 = 26 * 1024;            // fp32 B chunk [RCK][128] (single buffer, 16 KB)
 // RmsNorm batches
 constexpr int32_t N_XB = 0;                     // [NRMI][128] bf16 rows, gamma [128], results [NRMI][128]
 constexpr int32_t N_GB = 2 * 1024;
@@ -1710,6 +1718,11 @@ private:
     __aicore__ inline void Mat4Block(int32_t cb, int32_t& start, int32_t& end) const
     {
         const int32_t cols = static_cast<int32_t>(hckv_ + dr_);
+        if (c4Blocks_ == 5) {
+            start = cb * 128;
+            end = cb == 4 ? cols : start + 128;
+            return;
+        }
         start = (cb * cols / c4Blocks_) & ~127;
         end = (cb + 1 == c4Blocks_) ? cols : (((cb + 1) * cols / c4Blocks_) & ~127);
     }
@@ -2307,16 +2320,16 @@ private:
     }
 
     // the chunks of one pass: RCK = 32 k values per chunk.  The bf16 A / B chunks land in single buffers (the load of
-    // chunk c + 2 waits for the casts of chunk c + 1) and are cast once; the fp32 A chunks are double buffered, the fp32
-    // B chunk is single (the cast of chunk c + 1 follows the steps of chunk c in the vector pipe).
+    // chunk c + 2 waits for the casts of chunk c + 1) and are cast once; the fp32 A chunk and the fp32
+    // B chunk are single buffered (the cast of chunk c + 1 follows the steps of chunk c in the vector pipe).
     template <int32_t G>
     __aicore__ inline void ReplayChunksF(const GlobalTensor<bfloat16_t>& aGm, int64_t aBase,
                                          const GlobalTensor<bfloat16_t>& bGm, int64_t bBase, int64_t lda, int64_t ldb,
                                          int32_t mCur, int32_t w, int32_t kTotal)
     {
-        // Fit up to eight 64-lane repeats in one gather without crossing
+        // Fit up to sixteen 64-lane repeats in one gather without crossing
         // the 32-element chunk boundary.
-        constexpr int32_t steps = G == 1 ? 8 : (G == 2 ? 4 : 2);
+        constexpr int32_t steps = G == 1 ? 16 : (G == 2 ? 8 : 4);
         constexpr int32_t lanes = G * 64;
         for (int32_t j = 1; j < steps; ++j) {
             Adds(Wu(W_OFFA + j * lanes * 4).ReinterpretCast<int32_t>(),
@@ -2349,7 +2362,7 @@ private:
         for (int32_t c = 0; c < nChunks; ++c) {
             const int32_t kCur = (c + 1 == nChunks) ? kTotal - c * RCK : RCK;
             const int32_t k0 = c * RCK;
-            LocalTensor<float> af = (c & 1) == 0 ? Wf(W_AF0) : Wf(W_AF1);
+            LocalTensor<float> af = Wf(W_AF0);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
             Cast(af, ab, RoundMode::CAST_NONE, mCur * RCK);
             Cast(bf, bb, RoundMode::CAST_NONE, RCK * w);
