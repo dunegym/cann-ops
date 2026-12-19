@@ -98,6 +98,29 @@ class CacheSchedule(unittest.TestCase):
                         self.assertLess((95 * 32 + k + j) * 4, 12 * 1024)
                         self.assertLess(((k + j) * w + w - 1) * 4, 16 * 1024)
 
+    def test_narrow_s2_stripes(self):
+        for heads in (1, 2, 3, 4):
+            for t in range(1, 65):
+                batch = t * heads // 3
+                if not batch:
+                    continue
+                for cores in (24, 32, 40, 48, 64):
+                    for d in (64, 128, 256):
+                        groups = heads * (d + 64) // 64
+                        workers = cores // groups if t >= 48 else 1
+                        step = workers * 8
+                        height = (min(t, batch) + step - 1) // step * 8
+                        for start in range(0, t, batch):
+                            rows = min(batch, t - start)
+                            visits = [0] * (rows * groups)
+                            for core in range(cores):
+                                stripe, col = divmod(core, groups)
+                                first = stripe * height
+                                for r in range(first, min(first + height, rows)):
+                                    visits[r * groups + col] += 1
+                            self.assertEqual(visits, [1] * (rows * groups))
+                            self.assertLessEqual(162 * 1024 + (start + rows) * 128, 170 * 1024)
+
     def test_narrow_projection(self):
         for heads in (1, 2, 4):
             for t in range(1, 65):

@@ -336,7 +336,9 @@ private:
         defer_ = true;
         hold_ = static_cast<int32_t>(t_);
         StageMatmul1And4();
-        SyncVectors();
+        // Each AIV publishes its own UB slice. Cross-core reads begin only
+        // after the barrier following the first Query store.
+        PipeBarrier<PIPE_ALL>();
         LocalTensor<bfloat16_t> first = ubBuf_.Get<bfloat16_t>()[146 * 512];
         LocalTensor<bfloat16_t> second = ubBuf_.Get<bfloat16_t>()[162 * 512];
         const int32_t batch = static_cast<int32_t>(t_ * nHeads_ / 3);
@@ -345,7 +347,15 @@ private:
         DataCopyParams cp;
         cp.blockLen = 4;
         cp.srcStride = 0;
-        pending_ = 16 * 512;
+        // Assign idle AIVs to disjoint row stripes of the same S2 column.
+        // Keep each stripe at its original row offset until KV has consumed Query.
+        const int32_t groups = static_cast<int32_t>(cols / CGB);
+        const int32_t workers = t_ >= 48 ? aivNum_ / groups : 1;
+        const int32_t stripe = aivIdx_ / groups;
+        const int32_t s2Col = (aivIdx_ % groups) * CGB;
+        const int32_t height = ((batch < t_ ? batch : static_cast<int32_t>(t_)) + workers * 8 - 1)
+                               / (workers * 8) * 8;
+        const int32_t row = stripe * height;
         for (int32_t start = 0; start < t_; start += batch) {
             const int32_t rows = t_ - start < batch ? static_cast<int32_t>(t_) - start : batch;
             if (col < hcq_) {
@@ -358,9 +368,10 @@ private:
                 RmsNormRow(queryGm_, r * hcq_, static_cast<int32_t>(hcq_), gammaCqGm_, epsCq_, queryGm_, r * hcq_);
             }
             SyncVectors();
-            if (col < cols) {
-                hold_ = rows;
-                GemmSeq(queryGm_, 0, 0, hcq_, wUqQrGm_, col, cols, queryGm_, 0, col, cols, rows,
+            if (row < rows) {
+                hold_ = rows - row < height ? rows - row : height;
+                pending_ = 16 * 512 + (start + row) * CGB;
+                GemmSeq(queryGm_, row, 0, hcq_, wUqQrGm_, s2Col, cols, queryGm_, 0, s2Col, cols, hold_,
                         static_cast<int32_t>(hcq_));
             }
             SyncVectors();
@@ -382,9 +393,13 @@ private:
         SyncVectors();
         StageNorm2Rope2();
         SyncVectors();
-        if (col < cols) {
-            cp.dstStride = static_cast<uint16_t>((cols - CGB) / 16);
-            DataCopy(queryGm_[col], second, cp);
+        cp.dstStride = static_cast<uint16_t>((cols - CGB) / 16);
+        for (int32_t start = 0; start < t_; start += batch) {
+            const int32_t rows = t_ - start < batch ? static_cast<int32_t>(t_) - start : batch;
+            if (row < rows) {
+                cp.blockCount = static_cast<uint16_t>(rows - row < height ? rows - row : height);
+                DataCopy(queryGm_[(start + row) * cols + s2Col], second[(start + row) * CGB], cp);
+            }
         }
         SyncVectors();
         hold_ = static_cast<int32_t>(t_);
@@ -506,6 +521,7 @@ private:
         const GlobalTensor<bfloat16_t>& cGm, int64_t cRow0, int64_t cCol0, int64_t ldc,
         int32_t rows, int32_t kTotal)
     {
+        // Brcb needs eight-row alignment. Accumulate only live rows.
         const int32_t rpad = (rows + 7) & ~7;
         const int32_t accElems = rpad * CGB;
         BuildTransposeIdx(rpad);
@@ -553,8 +569,8 @@ private:
         bp.dstBlkStride = 1;
         bp.dstRepStride = 8;
 
-        Duplicate(acc, 0.0f, accElems);
-        Duplicate(pan, 0.0f, accElems);
+        Duplicate(acc, 0.0f, rows * CGB);
+        Duplicate(pan, 0.0f, rows * CGB);
         int32_t panelEnd = PanelLen(0, kTotal);
 
         const int32_t nChunk = kTotal / CK;
@@ -583,9 +599,9 @@ private:
             // K is 7168, 1536 or D (64/128/256). Panel sizes are 1024,
             // 768 or D respectively, so every boundary is a CK multiple.
             if (ci * CK == panelEnd) {
-                Add(acc, acc, pan, static_cast<uint64_t>(64), static_cast<uint8_t>(rpad), ap);
+                Add(acc, acc, pan, static_cast<uint64_t>(64), static_cast<uint8_t>(rows), ap);
                 PipeBarrier<PIPE_V>();
-                Duplicate(pan, 0.0f, accElems);
+                Duplicate(pan, 0.0f, rows * CGB);
                 PipeBarrier<PIPE_V>();
                 panelEnd += PanelLen(ci * CK, kTotal);
             }
@@ -597,7 +613,7 @@ private:
                 #pragma unroll
                 for (int32_t j = 0; j < 8; ++j) {
                     MulAddDst(pan, wf[(kk + j) * CGB], xbc[j * rpad * 8],
-                              static_cast<uint64_t>(64), static_cast<uint8_t>(rpad), mp);
+                              static_cast<uint64_t>(64), static_cast<uint8_t>(rows), mp);
                     PipeBarrier<PIPE_V>();
                 }
             }
@@ -607,19 +623,25 @@ private:
         if (nChunk >= 2) {
             WaitFlag<HardEvent::V_MTE2>(static_cast<event_t>(EVENT_ID0 + ((nChunk - 2) & 1)));
         }
-        Add(acc, acc, pan, static_cast<uint64_t>(64), static_cast<uint8_t>(rpad), ap);   // the last panel
+        Add(acc, acc, pan, static_cast<uint64_t>(64), static_cast<uint8_t>(rows), ap);   // the last panel
         PipeBarrier<PIPE_V>();
 
-        Cast(outB, acc, RoundMode::CAST_RINT, accElems);
+        // A fully deferred tile has no immediate GM consumer. Convert only the
+        // live rows so the padded tail cannot overwrite the next UB slice.
+        if (defer_ && hold_ == rows) {
+            LocalTensor<bfloat16_t> saved = ubBuf_.Get<bfloat16_t>()[146 * 512 + pending_];
+            Cast(saved, acc, RoundMode::CAST_RINT, rows * CGB);
+            PipeBarrier<PIPE_V>();
+            pending_ += rows * CGB;
+            return;
+        }
+        Cast(outB, acc, RoundMode::CAST_RINT, rows * CGB);
         if (defer_) {
             PipeBarrier<PIPE_V>();
             LocalTensor<uint16_t> dst = ubBuf_.Get<uint16_t>()[146 * 1024 / 2 + pending_];
             Or(dst, outB.ReinterpretCast<uint16_t>(), outB.ReinterpretCast<uint16_t>(), hold_ * CGB);
             PipeBarrier<PIPE_V>();
             pending_ += hold_ * CGB;
-            if (hold_ == rows) {
-                return;
-            }
             cRow0 += hold_;
             rows -= hold_;
             outB = outB[hold_ * CGB];
