@@ -10,6 +10,19 @@ def blocks(t, limit=96):
 
 
 class CacheSchedule(unittest.TestCase):
+    def test_vector_chunk_depth(self):
+        for rows in range(1, 65):
+            pad = (rows + 7) // 8 * 8
+            depth = 64 if rows <= 32 else 32
+            for panel in (64, 128, 256, 768, 1024):
+                self.assertEqual(panel % depth, 0)
+            # Accumulator, broadcast, result, double-buffered weights and
+            # activations (BF16 and FP32), followed by transposed activations.
+            size = pad * 64 * (4 + 4 + 2) + 12 * depth * (64 + pad) + 4 * pad * depth
+            self.assertLessEqual(size, 104 * 1024)
+            self.assertLessEqual(pad * depth * 4, 8 * 1024)
+            self.assertLessEqual(128 * 1024 + pad * 64 * 4, 146 * 1024)
+
     def test_ub_capacity(self):
         for t in range(48, 97):
             short = blocks(t, 32)

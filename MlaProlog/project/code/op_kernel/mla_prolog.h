@@ -26,7 +26,12 @@ namespace NsMlaProlog {
 using namespace AscendC;
 
 constexpr int32_t CGB = 64;              // columns per matmul work item
-constexpr int32_t CK = 32;               // k rows per chunk
+// A 64-deep tile fits below the transpose table for at most 32 rows.
+// Both layouts need no more than 2048 transpose offsets.
+__aicore__ inline int32_t ChunkDepth(int32_t rows)
+{
+    return rows <= 32 ? 64 : 32;
+}
 constexpr int32_t UB_BYTES = 176 * 1024;
 constexpr int32_t OFF_FLAGS = 104 * 1024;        // barrier slots of all blocks + the block's own value, see BarrierSw
 constexpr int32_t OFF_TRANS_IDX = 112 * 1024;     // Gather table of the [row][k] -> [k][row] transpose (<= 8 KB)
@@ -558,6 +563,7 @@ private:
         const GlobalTensor<bfloat16_t>& cGm, int64_t cRow0, int64_t cCol0, int64_t ldc,
         int32_t rows, int32_t kTotal)
     {
+        const int32_t depth = ChunkDepth(rows);
         // Brcb needs eight-row alignment. Accumulate only live rows.
         const int32_t rpad = (rows + 7) & ~7;
         const int32_t accElems = rpad * CGB;
@@ -567,10 +573,10 @@ private:
         const int32_t offXbc = offAcc + accElems * 4;
         const int32_t offOut = offXbc + 8 * rpad * 8 * 4;
         const int32_t offWb = offOut + accElems * 2;
-        const int32_t offWf = offWb + 2 * CK * CGB * 2;
-        const int32_t offXb = offWf + 2 * CK * CGB * 4;
-        const int32_t offXf = offXb + 2 * rpad * CK * 2;
-        const int32_t offXT = offXf + 2 * rpad * CK * 4;
+        const int32_t offWf = offWb + 2 * depth * CGB * 2;
+        const int32_t offXb = offWf + 2 * depth * CGB * 4;
+        const int32_t offXf = offXb + 2 * rpad * depth * 2;
+        const int32_t offXT = offXf + 2 * rpad * depth * 4;
         const int32_t offPan = OFF_CACHE_IDX;   // cache_index buffer: not in use during the matmul stages
 
         LocalTensor<float> acc = ubBuf_.Get<float>()[offAcc / 4];
@@ -580,13 +586,13 @@ private:
         LocalTensor<float> xT = ubBuf_.Get<float>()[offXT / 4];
         LocalTensor<uint32_t> idx = ubBuf_.Get<uint32_t>()[OFF_TRANS_IDX / 4];
         LocalTensor<bfloat16_t> wb0 = ubBuf_.Get<bfloat16_t>()[offWb / 2];
-        LocalTensor<bfloat16_t> wb1 = wb0[CK * CGB];
+        LocalTensor<bfloat16_t> wb1 = wb0[depth * CGB];
         LocalTensor<float> wf0 = ubBuf_.Get<float>()[offWf / 4];
-        LocalTensor<float> wf1 = wf0[CK * CGB];
+        LocalTensor<float> wf1 = wf0[depth * CGB];
         LocalTensor<bfloat16_t> xb0 = ubBuf_.Get<bfloat16_t>()[offXb / 2];
-        LocalTensor<bfloat16_t> xb1 = xb0[rpad * CK];
+        LocalTensor<bfloat16_t> xb1 = xb0[rpad * depth];
         LocalTensor<float> xf0 = ubBuf_.Get<float>()[offXf / 4];
-        LocalTensor<float> xf1 = xf0[rpad * CK];
+        LocalTensor<float> xf1 = xf0[rpad * depth];
 
         BinaryRepeatParams mp;                  // repeat r = row r; src1: every block reads broadcast block r
         mp.dstBlkStride = 1;
@@ -610,7 +616,7 @@ private:
         Duplicate(pan, 0.0f, rows * CGB);
         int32_t panelEnd = PanelLen(0, kTotal);
 
-        const int32_t nChunk = kTotal / CK;
+        const int32_t nChunk = kTotal / depth;
         const int64_t aOff = aRow0 * lda + aCol0;
         GemmLoadChunk(aGm, aOff, lda, rows, bGm, bCol0, ldb, 0, xb0, xb1, wb0, wb1);
         for (int32_t ci = 0; ci < nChunk; ++ci) {
@@ -627,23 +633,23 @@ private:
             const LocalTensor<bfloat16_t>& xb = (cur == 0) ? xb0 : xb1;
             const LocalTensor<float>& wf = (cur == 0) ? wf0 : wf1;
             const LocalTensor<float>& xf = (cur == 0) ? xf0 : xf1;
-            Cast(wf, wb, RoundMode::CAST_NONE, CK * CGB);
-            Cast(xf, xb, RoundMode::CAST_NONE, rpad * CK);
+            Cast(wf, wb, RoundMode::CAST_NONE, depth * CGB);
+            Cast(xf, xb, RoundMode::CAST_NONE, rpad * depth);
             PipeBarrier<PIPE_V>();
-            Gather(xT, xf, idx, 0, rpad * CK);
+            Gather(xT, xf, idx, 0, rpad * depth);
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_MTE2>(static_cast<event_t>(EVENT_ID0 + cur));
             // K is 7168, 1536 or D (64/128/256). Panel sizes are 1024,
-            // 768 or D respectively, so every boundary is a CK multiple.
-            if (ci * CK == panelEnd) {
+            // 768 or D respectively, so every boundary is a depth multiple.
+            if (ci * depth == panelEnd) {
                 Add(acc, acc, pan, static_cast<uint64_t>(64), static_cast<uint8_t>(rows), ap);
                 PipeBarrier<PIPE_V>();
                 Duplicate(pan, 0.0f, rows * CGB);
                 PipeBarrier<PIPE_V>();
-                panelEnd += PanelLen(ci * CK, kTotal);
+                panelEnd += PanelLen(ci * depth, kTotal);
             }
             // Eight consecutive K rows share one broadcast. At most 64 repeats.
-            for (int32_t kk = 0; kk < CK; kk += 8) {
+            for (int32_t kk = 0; kk < depth; kk += 8) {
                 Brcb(xbc, xT[kk * rpad], static_cast<uint8_t>(rpad), bp);
                 PipeBarrier<PIPE_V>();
                 // BF16 products fit in fp32 for the specified range. Preserve K order.
@@ -695,23 +701,24 @@ private:
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
     }
 
-    // Copy chunk ci of A ([rows][CK], row stride lda) and of B ([CK][64], row stride ldb) into buffer ci & 1
+    // Copy chunk ci of A ([rows][depth], row stride lda) and of B ([depth][64], row stride ldb) into buffer ci & 1
     __aicore__ inline void GemmLoadChunk(
         const GlobalTensor<bfloat16_t>& aGm, int64_t aOff, int64_t lda, int32_t rows,
         const GlobalTensor<bfloat16_t>& bGm, int64_t bCol0, int64_t ldb, int32_t ci,
         const LocalTensor<bfloat16_t>& xb0, const LocalTensor<bfloat16_t>& xb1,
         const LocalTensor<bfloat16_t>& wb0, const LocalTensor<bfloat16_t>& wb1)
     {
+        const int32_t depth = ChunkDepth(rows);
         const int32_t cur = ci & 1;
-        const int64_t kc = static_cast<int64_t>(ci) * CK;
+        const int64_t kc = static_cast<int64_t>(ci) * depth;
         DataCopyParams xp;
         xp.blockCount = static_cast<uint16_t>(rows);
-        xp.blockLen = static_cast<uint16_t>(CK * 2 / 32);
-        xp.srcStride = static_cast<uint32_t>((lda - CK) * 2 / 32);
+        xp.blockLen = static_cast<uint16_t>(depth * 2 / 32);
+        xp.srcStride = static_cast<uint32_t>((lda - depth) * 2 / 32);
         xp.dstStride = 0;
         DataCopy(cur == 0 ? xb0 : xb1, aGm[aOff + kc], xp);
         DataCopyParams wp;
-        wp.blockCount = static_cast<uint16_t>(CK);
+        wp.blockCount = static_cast<uint16_t>(depth);
         wp.blockLen = static_cast<uint16_t>(CGB * 2 / 32);
         wp.srcStride = static_cast<uint32_t>((ldb - CGB) * 2 / 32);
         wp.dstStride = 0;
@@ -722,6 +729,7 @@ private:
     // Gather offsets (bytes, as the Gather API expects) that transpose [row][k] into [k][row]
     __aicore__ inline void BuildTransposeIdx(int32_t rpad)
     {
+        const int32_t depth = ChunkDepth(rpad);
         if (idxRpad_ == rpad) {
             return;
         }
@@ -729,11 +737,11 @@ private:
         // Construct one column, then double the number of populated columns
         // per vector instruction. The row stride is a whole number of blocks.
         for (int32_t r = 0; r < rpad; ++r) {
-            idx.SetValue(r, static_cast<uint32_t>(r * CK * 4));
+            idx.SetValue(r, static_cast<uint32_t>(r * depth * 4));
         }
         PipeBarrier<PIPE_ALL>();
         LocalTensor<int32_t> offsets = idx.ReinterpretCast<int32_t>();
-        for (int32_t k = 1; k < CK; k *= 2) {
+        for (int32_t k = 1; k < depth; k *= 2) {
             Adds(offsets[k * rpad], offsets, k * 4, k * rpad);
             PipeBarrier<PIPE_V>();
         }
