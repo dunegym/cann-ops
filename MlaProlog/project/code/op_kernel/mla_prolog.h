@@ -216,6 +216,7 @@ public:
         cacheIndexGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(cache_index));
 
         queryGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(query));
+        partialGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(query));
         queryRopeGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(query_rope));
         kvCacheOutGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(kv_cache_updated));
         krCacheOutGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(kr_cache_updated));
@@ -404,8 +405,13 @@ private:
         // Assign idle AIVs to disjoint row stripes of the same S2 column.
         // Keep each stripe at its original row offset until KV has consumed Query.
         const int32_t groups = static_cast<int32_t>(cols / CGB);
-        const int32_t workers = t_ >= 48 ? aivNum_ / groups : 1;
-        const int32_t stripe = aivIdx_ / groups;
+        // A pair of AIVs computes the two independent 768-term panels.
+        // One FP32 intermediate must fit over the retired BF16 S1 batch.
+        const bool split = cols * 2 <= hcq_ && groups * 2 <= aivNum_;
+        const int32_t workers = split ? aivNum_ / (groups * 2) : (t_ >= 48 ? aivNum_ / groups : 1);
+        const int32_t team = workers * groups;
+        const bool upper = split && aivIdx_ >= team;
+        const int32_t stripe = (aivIdx_ - (upper ? team : 0)) / groups;
         const int32_t s2Col = (aivIdx_ % groups) * CGB;
         const int32_t height = ((batch < t_ ? batch : static_cast<int32_t>(t_)) + workers * 8 - 1)
                                / (workers * 8) * 8;
@@ -425,8 +431,26 @@ private:
             if (row < rows) {
                 hold_ = rows - row < height ? rows - row : height;
                 pending_ = 16 * 512 + (start + row) * CGB;
-                GemmSeq(queryGm_, row, 0, hcq_, wUqQrGm_, s2Col, cols, queryGm_, 0, s2Col, cols, hold_,
-                        static_cast<int32_t>(hcq_));
+                const int32_t k = upper ? 768 : 0;
+                GemmSeq(queryGm_, row, k, hcq_, wUqQrGm_, k * cols + s2Col, cols, queryGm_, 0,
+                        s2Col, cols, hold_, split ? 768 : static_cast<int32_t>(hcq_));
+            }
+            if (split) {
+                SyncVectors();
+                LocalTensor<float> panel = ubBuf_.Get<float>()[OFF_CACHE_IDX / 4];
+                const int32_t base = (s2Col / CGB * rows + row) * CGB;
+                if (!upper && row < rows) {
+                    DataCopy(partialGm_[base], panel, hold_ * CGB);
+                }
+                SyncVectors();
+                if (upper && row < rows) {
+                    LocalTensor<float> lo = ubBuf_.Get<float>();
+                    DataCopy(lo, partialGm_[base], hold_ * CGB);
+                    PipeBarrier<PIPE_ALL>();
+                    Add(lo, lo, panel, hold_ * CGB);
+                    PipeBarrier<PIPE_V>();
+                    Cast(second[(start + row) * CGB], lo, RoundMode::CAST_RINT, hold_ * CGB);
+                }
             }
             SyncVectors();
         }
@@ -450,7 +474,7 @@ private:
         cp.dstStride = static_cast<uint16_t>((cols - CGB) / 16);
         for (int32_t start = 0; start < t_; start += batch) {
             const int32_t rows = t_ - start < batch ? static_cast<int32_t>(t_) - start : batch;
-            if (row < rows) {
+            if ((!split || upper) && row < rows) {
                 cp.blockCount = static_cast<uint16_t>(rows - row < height ? rows - row : height);
                 DataCopy(queryGm_[(start + row) * cols + s2Col], second[(start + row) * CGB], cp);
             }
@@ -830,6 +854,10 @@ private:
         if (nChunk >= 2) {
             WaitFlag<HardEvent::V_MTE2>(static_cast<event_t>(EVENT_ID0 + ((nChunk - 2) & 1)));
         }
+        if (kTotal == 768) {
+            // NarrowProjection combines this partial sum before BF16 rounding.
+            return;
+        }
         Add(acc, acc, pan, static_cast<uint64_t>(64), static_cast<uint8_t>(rows), ap);   // the last panel
         PipeBarrier<PIPE_V>();
 
@@ -1097,6 +1125,7 @@ private:
     GlobalTensor<bfloat16_t> kvCacheGm_, krCacheGm_;
     GlobalTensor<int64_t> cacheIndexGm_;
 
+    GlobalTensor<float> partialGm_;
     GlobalTensor<bfloat16_t> queryGm_, queryRopeGm_, kvCacheOutGm_, krCacheOutGm_;
     GlobalTensor<bfloat16_t> wsMat1Gm_, wsNorm1Gm_, wsMat2Gm_, wsMat4Gm_;
 

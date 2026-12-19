@@ -10,6 +10,22 @@ def blocks(t, limit=96):
 
 
 class CacheSchedule(unittest.TestCase):
+    def test_split_projection(self):
+        for cores in (24, 32, 40, 48, 64):
+            for groups in (2, 3, 4, 5, 6, 8, 9, 10, 12):
+                workers = cores // (groups * 2)
+                team = groups * workers
+                for rows in range(1, 65):
+                    height = (rows + 8 * workers - 1) // (8 * workers) * 8
+                    counts = [[0] * (groups * rows) for _ in range(2)]
+                    for core in range(cores):
+                        upper = int(core >= team)
+                        stripe, col = divmod(core - upper * team, groups)
+                        for r in range(stripe * height, min((stripe + 1) * height, rows)):
+                            counts[upper][col * rows + r] += 1
+                    self.assertEqual(counts, [[1] * (groups * rows)] * 2)
+                    self.assertLessEqual(groups * rows * 64 * 4, rows * 1536 * 2)
+
     def test_repeated_panel_layout(self):
         for rows in range(1, 5):
             for r in range(rows):
