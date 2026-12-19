@@ -66,3 +66,26 @@ vcpkg_installed/
 # test output & cache
 Testing/
 .cache/
+
+# Python bytecode, test caches and local environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Ascend C build outputs and local operator workspaces
+build_out/
+*.run
+/*/work/
+
+# Local credentials and CANNJudge session data
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.cannjudge/
+session.json
+cannjudge-captcha-*.svg
+.claude/settings.local.json

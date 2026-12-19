@@ -1,0 +1,177 @@
+{
+  "version": 1,
+  "problem_id": "6acef213e769892927149a50",
+  "code_template": "gitcode_template_noopapi",
+  "files": [
+    {
+      "path": "build.sh",
+      "editable": false,
+      "sha256": "804491956051ba1e0f2f0dc295b76ac39b47f3a9946a82e42a39b63c89c87524"
+    },
+    {
+      "path": "CMakeLists.txt",
+      "editable": false,
+      "sha256": "b3c41ad2db0a8735a67c7c9f95fb0aab5f400e981ddfe42d1dcd6bc17adae4f4"
+    },
+    {
+      "path": "examples/CMakeLists.txt",
+      "editable": false,
+      "sha256": "e8bc2f7240a440a389dffabea56912218b38d98a15e47174b7cd2b32d9274fcf"
+    },
+    {
+      "path": "examples/run.sh",
+      "editable": false,
+      "sha256": "049be30836123fb8f63e61ef31793be0fc2f19ca0ac1a5939570bc2d678b3213"
+    },
+    {
+      "path": "examples/test_aclnn_conv_transpose2_d.cpp",
+      "editable": false,
+      "sha256": "ba7058b18c47e0985072fd2054062a36651c20cac09b68f19795711ac1b6c8d7"
+    },
+    {
+      "path": "op_host/CMakeLists.txt",
+      "editable": false,
+      "sha256": "ea0a63ec374339cbef38570b5666cc5b6ab592ea9ba5560ceb80f19dc8e86a53"
+    },
+    {
+      "path": "op_host/conv_transpose2_d_def.cpp",
+      "editable": true,
+      "sha256": "737ed51d0a8ab72e19df1b19fee49b7b2277e6a5448c2e0941320f3d3514ba9d"
+    },
+    {
+      "path": "op_host/conv_transpose2_d_infershape.cpp",
+      "editable": true,
+      "sha256": "96d90d3800fe7e0834fea54d3b7b0a006214bb80c84f8e343304f699874bc27d"
+    },
+    {
+      "path": "op_host/conv_transpose2_d_tiling.cpp",
+      "editable": true,
+      "sha256": "f43739613d4eb2e2fbcc68985a5722ace246b5156948777ebd61983851b5d29e"
+    },
+    {
+      "path": "op_kernel/CMakeLists.txt",
+      "editable": false,
+      "sha256": "803fb189cb5bb83c1003e43e7df99db42fc838fa53ea8f0fce9dc6ccd3561d6b"
+    },
+    {
+      "path": "op_kernel/conv_transpose2_d_tiling_data.h",
+      "editable": true,
+      "sha256": "d77d0cd3e7ccf32811e69c57f35b3c8cb09fd8083bc5fee7e533d2c605f66f81"
+    },
+    {
+      "path": "op_kernel/conv_transpose2_d_tiling_key.h",
+      "editable": true,
+      "sha256": "6baf56a397f57ec6c38f023ba9d0861e1f54897738248c3a4bbf1f87d772e250"
+    },
+    {
+      "path": "op_kernel/conv_transpose2_d.cpp",
+      "editable": true,
+      "sha256": "b0077f00470d797c52beed0c8369945757db5a6ebf049c89f7473705ec153b46"
+    },
+    {
+      "path": "op_kernel/conv_transpose2_d.h",
+      "editable": true,
+      "sha256": "ae5d49641f820c80b96153ede04f625ba29b5bae3c173cc723c97289bee58982"
+    },
+    {
+      "path": "tests/ut/cmake/BuildGoogleTest.cmake",
+      "editable": false,
+      "sha256": "eb7540a97ce57197cec5c1fcf6c90686beb8a2cf8411682539bc9d6c2dbe46b0"
+    },
+    {
+      "path": "tests/ut/CMakeLists.txt",
+      "editable": false,
+      "sha256": "09dcd05fc0827f3ba122657ccc12a289d8c32a974bada267252779600971a2f0"
+    },
+    {
+      "path": "tests/ut/common/any_value.h",
+      "editable": false,
+      "sha256": "fd37a6a75fc49ffb6dde10267e95674d3c0d3d720eb6d8a24c15419d17af3482"
+    },
+    {
+      "path": "tests/ut/common/infershape_case_executor.cpp",
+      "editable": false,
+      "sha256": "172366324b825f2d08ea6a7cc4a91cefdd0c9444d8f709ce1edf98d5cd858af9"
+    },
+    {
+      "path": "tests/ut/common/infershape_case_executor.h",
+      "editable": false,
+      "sha256": "6f82b554d0af69714ec41f94c13c80838ce119bde11424fbe7c041d34289017e"
+    },
+    {
+      "path": "tests/ut/common/infershape_context_faker.cpp",
+      "editable": false,
+      "sha256": "fa2ee2cdc652adeb9e38cf15b661ffdade693237080c17739c851d309c2495f3"
+    },
+    {
+      "path": "tests/ut/common/infershape_context_faker.h",
+      "editable": false,
+      "sha256": "bfed57bf7f11ba0aaf4fe1b456043d6469f8b73d2548f2573ba5edb74cd4d79c"
+    },
+    {
+      "path": "tests/ut/common/tiling_case_executor.cpp",
+      "editable": false,
+      "sha256": "c648e9a5b04606bdb041c0a5aa7a7583aea285dfc0f48e1b1e78acbaf366ea78"
+    },
+    {
+      "path": "tests/ut/common/tiling_case_executor.h",
+      "editable": false,
+      "sha256": "a061a5d1f271d1069b4b7257e0a9bc1efa6d34cd387cddbc6801a1a08f5d0bf7"
+    },
+    {
+      "path": "tests/ut/common/tiling_context_faker.cpp",
+      "editable": false,
+      "sha256": "8c26f88355f12f46255a2f69d0da355844d5cc9387b75f5daefabd94f46bb4a2"
+    },
+    {
+      "path": "tests/ut/common/tiling_context_faker.h",
+      "editable": false,
+      "sha256": "506633595884cd2e3af30496a462164ae1021228c9dfe839a3aad4df4e88e630"
+    },
+    {
+      "path": "tests/ut/op_host/CMakeLists.txt",
+      "editable": false,
+      "sha256": "4efd635643981986b6c8befab91bfd19956a500af8c11ced3eb2ead413c1683f"
+    },
+    {
+      "path": "tests/ut/op_host/test_conv_transpose2_d_tiling.cpp",
+      "editable": false,
+      "sha256": "c9ddc3fc458e5fe3e8cce4996e442abe725162fadcee315b82ecb60bc6ecb9a4"
+    },
+    {
+      "path": "tests/ut/op_host/test_op_host_main.cpp",
+      "editable": false,
+      "sha256": "017edec31d0e7dd4314f1f008e55290a32455e8c3b9d4ac8fba7e2ea2192e114"
+    },
+    {
+      "path": "tests/ut/op_kernel/CMakeLists.txt",
+      "editable": false,
+      "sha256": "d8443fc4312318ad51a290a7b2e201d3dfc5d74c6727d036c69121ad066dcd1c"
+    },
+    {
+      "path": "tests/ut/op_kernel/conv_transpose2_d_data/compare_data.py",
+      "editable": false,
+      "sha256": "451d7663b72ea2f08550712dff28827bbc0414a58705afdf590e81f94fd713a9"
+    },
+    {
+      "path": "tests/ut/op_kernel/conv_transpose2_d_data/gen_data.py",
+      "editable": false,
+      "sha256": "394eac3b31c7e22ba9063944d626065ef474d77b37e6373f0f592cbc95068da9"
+    },
+    {
+      "path": "tests/ut/op_kernel/conv_transpose2_d_tiling.h",
+      "editable": false,
+      "sha256": "fb49cdda1f844b732ba1a596b6cb5996d73a59204ded5ec9c954fc170c439e90"
+    },
+    {
+      "path": "tests/ut/op_kernel/test_conv_transpose2_d.cpp",
+      "editable": false,
+      "sha256": "dd49c0e6dae21c4d2e522a313d6d88ceac622a5da196d9dc0ab3f62b6fed700c"
+    },
+    {
+      "path": "tests/ut/run.sh",
+      "editable": false,
+      "sha256": "0392d40a02bf739d9d62bebb810075645c483f0d614d0bf73ec7cb3e362e6c9b"
+    }
+  ]
+}

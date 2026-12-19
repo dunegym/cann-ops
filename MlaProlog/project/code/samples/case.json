@@ -1,0 +1,361 @@
+{
+  "source_case": "npu_cases[0]",
+  "function": "impl",
+  "attributes": {
+    "cache_mode": "PA_BSND",
+    "rmsnorm_epsilon_cq": 1e-05,
+    "rmsnorm_epsilon_ckv": 1e-05
+  },
+  "inputs": [
+    {
+      "name": "token_x",
+      "kind": "required",
+      "tensors": [
+        {
+          "file": "token_x.bin",
+          "dtype": "bfloat16",
+          "shape": [
+            7,
+            7168
+          ],
+          "bytes": 100352,
+          "elements": 50176,
+          "range": [
+            -1,
+            1
+          ],
+          "value": null,
+          "url": null
+        }
+      ]
+    },
+    {
+      "name": "weight_dq",
+      "kind": "required",
+      "tensors": [
+        {
+          "file": "weight_dq.bin",
+          "dtype": "bfloat16",
+          "shape": [
+            7168,
+            1536
+          ],
+          "bytes": 22020096,
+          "elements": 11010048,
+          "range": [
+            -0.05,
+            0.05
+          ],
+          "value": null,
+          "url": null
+        }
+      ]
+    },
+    {
+      "name": "weight_uq_qr",
+      "kind": "required",
+      "tensors": [
+        {
+          "file": "weight_uq_qr.bin",
+          "dtype": "bfloat16",
+          "shape": [
+            1536,
+            128
+          ],
+          "bytes": 393216,
+          "elements": 196608,
+          "range": [
+            -0.05,
+            0.05
+          ],
+          "value": null,
+          "url": null
+        }
+      ]
+    },
+    {
+      "name": "weight_uk",
+      "kind": "required",
+      "tensors": [
+        {
+          "file": "weight_uk.bin",
+          "dtype": "bfloat16",
+          "shape": [
+            1,
+            64,
+            512
+          ],
+          "bytes": 65536,
+          "elements": 32768,
+          "range": [
+            -0.05,
+            0.05
+          ],
+          "value": null,
+          "url": null
+        }
+      ]
+    },
+    {
+      "name": "weight_dkv_kr",
+      "kind": "required",
+      "tensors": [
+        {
+          "file": "weight_dkv_kr.bin",
+          "dtype": "bfloat16",
+          "shape": [
+            7168,
+            576
+          ],
+          "bytes": 8257536,
+          "elements": 4128768,
+          "range": [
+            -0.05,
+            0.05
+          ],
+          "value": null,
+          "url": null
+        }
+      ]
+    },
+    {
+      "name": "rmsnorm_gamma_cq",
+      "kind": "required",
+      "tensors": [
+        {
+          "file": "rmsnorm_gamma_cq.bin",
+          "dtype": "bfloat16",
+          "shape": [
+            1536
+          ],
+          "bytes": 3072,
+          "elements": 1536,
+          "range": [
+            0.8,
+            1.2
+          ],
+          "value": null,
+          "url": null
+        }
+      ]
+    },
+    {
+      "name": "rmsnorm_gamma_ckv",
+      "kind": "required",
+      "tensors": [
+        {
+          "file": "rmsnorm_gamma_ckv.bin",
+          "dtype": "bfloat16",
+          "shape": [
+            512
+          ],
+          "bytes": 1024,
+          "elements": 512,
+          "range": [
+            0.8,
+            1.2
+          ],
+          "value": null,
+          "url": null
+        }
+      ]
+    },
+    {
+      "name": "rope_sin",
+      "kind": "required",
+      "tensors": [
+        {
+          "file": "rope_sin.bin",
+          "dtype": "bfloat16",
+          "shape": [
+            7,
+            64
+          ],
+          "bytes": 896,
+          "elements": 448,
+          "range": [
+            -1,
+            1
+          ],
+          "value": null,
+          "url": null
+        }
+      ]
+    },
+    {
+      "name": "rope_cos",
+      "kind": "required",
+      "tensors": [
+        {
+          "file": "rope_cos.bin",
+          "dtype": "bfloat16",
+          "shape": [
+            7,
+            64
+          ],
+          "bytes": 896,
+          "elements": 448,
+          "range": [
+            -1,
+            1
+          ],
+          "value": null,
+          "url": null
+        }
+      ]
+    },
+    {
+      "name": "kv_cache",
+      "kind": "required",
+      "tensors": [
+        {
+          "file": "kv_cache.bin",
+          "dtype": "bfloat16",
+          "shape": [
+            1,
+            16,
+            1,
+            512
+          ],
+          "bytes": 16384,
+          "elements": 8192,
+          "range": [
+            0,
+            0
+          ],
+          "value": null,
+          "url": null
+        }
+      ]
+    },
+    {
+      "name": "kr_cache",
+      "kind": "required",
+      "tensors": [
+        {
+          "file": "kr_cache.bin",
+          "dtype": "bfloat16",
+          "shape": [
+            1,
+            16,
+            1,
+            64
+          ],
+          "bytes": 2048,
+          "elements": 1024,
+          "range": [
+            0,
+            0
+          ],
+          "value": null,
+          "url": null
+        }
+      ]
+    },
+    {
+      "name": "cache_index",
+      "kind": "required",
+      "tensors": [
+        {
+          "file": "cache_index.bin",
+          "dtype": "int64",
+          "shape": [
+            7
+          ],
+          "bytes": 56,
+          "elements": 7,
+          "range": [
+            0,
+            15
+          ],
+          "value": null,
+          "url": null
+        }
+      ]
+    }
+  ],
+  "outputs": [
+    {
+      "name": "query",
+      "kind": "required",
+      "tensors": [
+        {
+          "file": "query.bin",
+          "dtype": "bfloat16",
+          "shape": [
+            7,
+            1,
+            512
+          ],
+          "bytes": 7168,
+          "elements": 3584,
+          "rtol": 0.001,
+          "atol": 0.001,
+          "tol": 0.001
+        }
+      ]
+    },
+    {
+      "name": "query_rope",
+      "kind": "required",
+      "tensors": [
+        {
+          "file": "query_rope.bin",
+          "dtype": "bfloat16",
+          "shape": [
+            7,
+            1,
+            64
+          ],
+          "bytes": 896,
+          "elements": 448,
+          "rtol": 0.001,
+          "atol": 0.001,
+          "tol": 0.001
+        }
+      ]
+    },
+    {
+      "name": "kv_cache_updated",
+      "kind": "required",
+      "tensors": [
+        {
+          "file": "kv_cache_updated.bin",
+          "dtype": "bfloat16",
+          "shape": [
+            1,
+            16,
+            1,
+            512
+          ],
+          "bytes": 16384,
+          "elements": 8192,
+          "rtol": 0.001,
+          "atol": 0.001,
+          "tol": 0.001
+        }
+      ]
+    },
+    {
+      "name": "kr_cache_updated",
+      "kind": "required",
+      "tensors": [
+        {
+          "file": "kr_cache_updated.bin",
+          "dtype": "bfloat16",
+          "shape": [
+            1,
+            16,
+            1,
+            64
+          ],
+          "bytes": 2048,
+          "elements": 1024,
+          "rtol": 0.001,
+          "atol": 0.001,
+          "tol": 0.001
+        }
+      ]
+    }
+  ]
+}

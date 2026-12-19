@@ -1,0 +1,197 @@
+{
+  "version": 1,
+  "problem_id": "6b1c01aa85ad43bbe09367cf",
+  "code_template": "gitcode_template_noopapi",
+  "files": [
+    {
+      "path": "build.sh",
+      "editable": false,
+      "sha256": "eae8a19012af3a5c184473f2606e17f32e4c7c397e02180eca75b4261769aa1b"
+    },
+    {
+      "path": "CMakeLists.txt",
+      "editable": false,
+      "sha256": "13d03c58ee84ffb38b6a2f2ea2c4045839efbfe5539ec94e4db1009e298ccc98"
+    },
+    {
+      "path": "examples/CMakeLists.txt",
+      "editable": false,
+      "sha256": "1bfa506c0085af738e59f9f6befa8499c069cbc6c0751230a412c7c4561bfb0f"
+    },
+    {
+      "path": "examples/run.sh",
+      "editable": false,
+      "sha256": "1ef6dba182d719df926303834e32a73cce856970d68151256ddbcbb4fe9f024c"
+    },
+    {
+      "path": "examples/sample_support.h",
+      "editable": false,
+      "sha256": "3af9ffac518aac44ec947fbc9fbbe947d68a6c53a080f28b7f926037fbb8e31e"
+    },
+    {
+      "path": "examples/test_aclnn_mla_prolog.cpp",
+      "editable": false,
+      "sha256": "c0f640976e13705d9698aa829e38502b39fa56cb017be75a856dbef7dbe88fc7"
+    },
+    {
+      "path": "op_host/CMakeLists.txt",
+      "editable": false,
+      "sha256": "1de444d1f669aabeb63b73b636b64a1532d74d7e056956150ba1465073aed96b"
+    },
+    {
+      "path": "op_host/mla_prolog_def.cpp",
+      "editable": true,
+      "sha256": "05b73fea24cf290797bb42c5a454455708ec0da60501a396ac1e09d080c43924"
+    },
+    {
+      "path": "op_host/mla_prolog_infershape.cpp",
+      "editable": true,
+      "sha256": "f93fde3052b941e487464a3d6fdda56cf28d9c8c3f5eca6efad6f90cb53a8bc3"
+    },
+    {
+      "path": "op_host/mla_prolog_tiling.cpp",
+      "editable": true,
+      "sha256": "706e3146cebb668e05c39c16061b0c40f6525c78fb03423b4e27e7eae3d48647"
+    },
+    {
+      "path": "op_kernel/CMakeLists.txt",
+      "editable": false,
+      "sha256": "803fb189cb5bb83c1003e43e7df99db42fc838fa53ea8f0fce9dc6ccd3561d6b"
+    },
+    {
+      "path": "op_kernel/mla_prolog_tiling_data.h",
+      "editable": true,
+      "sha256": "0b89acf2986eb28ba01d3d772f76e606d3f68991c4db343b499b54413c708459"
+    },
+    {
+      "path": "op_kernel/mla_prolog_tiling_key.h",
+      "editable": true,
+      "sha256": "79d831e991a337d6e444820e0c1dcc3ee4abc662d9e20f1c9aa7b0c3d0ae5cb2"
+    },
+    {
+      "path": "op_kernel/mla_prolog.cpp",
+      "editable": true,
+      "sha256": "68ff91b320f6a7a8aa6ad84fa5ef28e09d43905cea90d8723ce4270f48bbb438"
+    },
+    {
+      "path": "op_kernel/mla_prolog.h",
+      "editable": true,
+      "sha256": "0aa27ba932d5f27db4afb5bb553230fc9a8e33087e7a52495907fbfe9e95bfe5"
+    },
+    {
+      "path": "README.md",
+      "editable": false,
+      "sha256": "7f9bf3a841a3988ffb551f5ad168d00abc24e8f043be996c856d06c9d508e1a4"
+    },
+    {
+      "path": "samples/case.json",
+      "editable": false,
+      "sha256": "ac0117e8974dae9bea2ca241cf8c9786c69946691fbc9b8d152dd41768e67657"
+    },
+    {
+      "path": "samples/reference.py",
+      "editable": false,
+      "sha256": "d5d6ea0efada5758032ccaccbeae2a7a3b5c79135897e0328f910692fb0d4ebf"
+    },
+    {
+      "path": "samples/sample.py",
+      "editable": false,
+      "sha256": "92200893f5706d88496ba2d0cf77d48fd157883350a05839fcfaa079e26d1306"
+    },
+    {
+      "path": "tests/ut/cmake/BuildGoogleTest.cmake",
+      "editable": false,
+      "sha256": "51270daff5b349ce5f21f73e18d0b561f179541864158cafdef440ac7f81de93"
+    },
+    {
+      "path": "tests/ut/CMakeLists.txt",
+      "editable": false,
+      "sha256": "ae05731da63f1beff1e32cf27440a958e98b5bcc7c4f8671e0e96439b35a5ab7"
+    },
+    {
+      "path": "tests/ut/common/any_value.h",
+      "editable": false,
+      "sha256": "94c3bc4b66b984c67565fa140a780154fc2423ee37164397590fc08dc57d07ca"
+    },
+    {
+      "path": "tests/ut/common/infershape_case_executor.cpp",
+      "editable": false,
+      "sha256": "daa97c41fc64e205aa845f9cf248401d945424bc10da5893c286a87cb1a2866f"
+    },
+    {
+      "path": "tests/ut/common/infershape_case_executor.h",
+      "editable": false,
+      "sha256": "94b126cff506fe0340a887c135685b7ac2e3779cf20b1fcdf496e50924474423"
+    },
+    {
+      "path": "tests/ut/common/infershape_context_faker.cpp",
+      "editable": false,
+      "sha256": "98e57a09b514b9473c712e3df49b74278519b4b433c0c70ef8fc07f09390bd94"
+    },
+    {
+      "path": "tests/ut/common/infershape_context_faker.h",
+      "editable": false,
+      "sha256": "9acca6cc6c3078fc4734a6d5ca12a65c2db1af5664b0371793f89cd2bb0b4415"
+    },
+    {
+      "path": "tests/ut/common/tiling_case_executor.cpp",
+      "editable": false,
+      "sha256": "c3e1fbc6c8bbd9ac4e1e4816e114a93ebf4bf226c13d051971cb4b1f86494516"
+    },
+    {
+      "path": "tests/ut/common/tiling_case_executor.h",
+      "editable": false,
+      "sha256": "3046db4183f72778f3a4162617fde703d613dc9d7b5fbcbadf9cb45357ee4e5c"
+    },
+    {
+      "path": "tests/ut/common/tiling_context_faker.cpp",
+      "editable": false,
+      "sha256": "62f60bb4fc01448dbe88383c0e383a9446c95b3ca3662cb1b41a16e4c4a5d192"
+    },
+    {
+      "path": "tests/ut/common/tiling_context_faker.h",
+      "editable": false,
+      "sha256": "32fdc0c5bf68133fb37482413ae24dd3c0bda2cf314e9607fc6d8e174fc36ef3"
+    },
+    {
+      "path": "tests/ut/op_host/CMakeLists.txt",
+      "editable": false,
+      "sha256": "26563fbee17c510cd23e0ba1fb49edb611bd2353acd4c286d4e99294539bcb8f"
+    },
+    {
+      "path": "tests/ut/op_host/test_mla_prolog_tiling.cpp",
+      "editable": false,
+      "sha256": "0f852db29b9fd05ee837dc30888ed9362357292c02aa948e96c0d22cfc36f37d"
+    },
+    {
+      "path": "tests/ut/op_host/test_op_host_main.cpp",
+      "editable": false,
+      "sha256": "05ecb72d835ae5349de4f08053d8a5d7ea15825cae1a8afa6e24a7e2c73dba38"
+    },
+    {
+      "path": "tests/ut/op_kernel/CMakeLists.txt",
+      "editable": false,
+      "sha256": "fb7b27a8eff413e9b5073a692561d4422b9aaad17ab1f45b4947eb135bfb93e6"
+    },
+    {
+      "path": "tests/ut/op_kernel/mla_prolog_data/README.md",
+      "editable": false,
+      "sha256": "ffd9bb0b039727b52ed5ea3df627fb669ccd53b6752297d93bc8de786f76a934"
+    },
+    {
+      "path": "tests/ut/op_kernel/mla_prolog_tiling.h",
+      "editable": false,
+      "sha256": "884f1be10e08638c91b4dc719833d2611ecc804033e3f87aeb82271adec9eaa1"
+    },
+    {
+      "path": "tests/ut/op_kernel/test_mla_prolog.cpp",
+      "editable": false,
+      "sha256": "57f867bf80ef2eaa10e80c03db51c06b7760ac991d817ff9fc89f7090c55d53e"
+    },
+    {
+      "path": "tests/ut/run.sh",
+      "editable": false,
+      "sha256": "06e77318923c30e8696ccd5c33d6e7b8f34c7c444fdb228b9dbf686adf284f5c"
+    }
+  ]
+}
