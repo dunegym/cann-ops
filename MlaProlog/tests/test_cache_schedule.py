@@ -10,6 +10,17 @@ def blocks(t, limit=96):
 
 
 class CacheSchedule(unittest.TestCase):
+    def test_repeated_panel_layout(self):
+        for rows in range(1, 5):
+            for r in range(rows):
+                for k in range(16):
+                    for panel in range(7):
+                        self.assertEqual(r * 64 + panel * 8 * rows * 8, (panel * rows + r) * 64)
+                        self.assertEqual(k * 64 + panel * 128 * 8, (panel * 16 + k) * 64)
+                        self.assertEqual(k * rows + r + panel * 16 * rows, (panel * 16 + k) * rows + r)
+        self.assertEqual([j * 1024 + c * 16 + k for j in range(7) for c in range(64) for k in range(16)],
+                         list(range(7168)))
+
     def test_short_cache_last_writer(self):
         rng = random.Random(67)
         for t in range(1, 65):

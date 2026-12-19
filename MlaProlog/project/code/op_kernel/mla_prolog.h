@@ -584,12 +584,115 @@ private:
         }
     }
 
+    __aicore__ inline void LoadPanels(const GlobalTensor<bfloat16_t>& b, int64_t col, int64_t ldb,
+                                      int32_t rows, int32_t chunk)
+    {
+        const int32_t slot = chunk & 1;
+        LocalTensor<bfloat16_t> wb = ubBuf_.Get<bfloat16_t>()[slot * 7 * 16 * CGB];
+        LocalTensor<bfloat16_t> xb = ubBuf_.Get<bfloat16_t>()[112 * 512 + slot * 7 * 16 * 4];
+        DataCopyParams pw;
+        pw.blockCount = 16;
+        pw.blockLen = 4;
+        pw.srcStride = static_cast<uint16_t>((ldb - CGB) / 16);
+        pw.dstStride = 0;
+        for (int32_t j = 0; j < 7; ++j) {
+            DataCopy(wb[j * 16 * CGB], b[(j * 1024 + chunk * 16) * ldb + col], pw);
+        }
+        DataCopyParams px;
+        px.blockCount = 7;
+        px.blockLen = 1;
+        px.srcStride = 63;
+        px.dstStride = 0;
+        for (int32_t r = 0; r < rows; ++r) {
+            DataCopy(xb[r * 7 * 16], tokenXGm_[r * he_ + chunk * 16], px);
+        }
+        SetFlag<HardEvent::MTE2_V>(static_cast<event_t>(EVENT_ID0 + slot));
+    }
+
+    // For up to four tokens the seven 1024-term panels can be accumulated
+    // independently. WB[0,28), WF[56,84), XB[112,114), broadcast[116,130),
+    // saved tiles[146,147), XF[150,152), sums[154,161) in KiB.
+    __aicore__ inline void ProjectPanels(const GlobalTensor<bfloat16_t>& b, int64_t col, int64_t ldb,
+                                         int32_t rows, const GlobalTensor<bfloat16_t>& dst,
+                                         int64_t offset, int64_t ldc)
+    {
+        const int32_t tile = rows * CGB;
+        LocalTensor<float> wf = ubBuf_.Get<float>()[56 * 256];
+        LocalTensor<float> bc = ubBuf_.Get<float>()[116 * 256];
+        LocalTensor<float> xf = ubBuf_.Get<float>()[150 * 256];
+        LocalTensor<float> sums = ubBuf_.Get<float>()[154 * 256];
+        Duplicate(sums, 0.0f, 7 * tile);
+        PipeBarrier<PIPE_ALL>();
+        BinaryRepeatParams mp;
+        mp.dstBlkStride = 1;
+        mp.src0BlkStride = 1;
+        mp.src1BlkStride = 0;
+        mp.dstRepStride = static_cast<uint8_t>(8 * rows);
+        mp.src0RepStride = 128;
+        mp.src1RepStride = static_cast<uint8_t>(16 * rows);
+        BrcbRepeatParams bp;
+        bp.dstBlkStride = rows;
+        bp.dstRepStride = rows * 8;
+        LoadPanels(b, col, ldb, rows, 0);
+        for (int32_t c = 0; c < 64; ++c) {
+            const int32_t slot = c & 1;
+            if (c < 63) {
+                if (c > 0) {
+                    WaitFlag<HardEvent::V_MTE2>(static_cast<event_t>(EVENT_ID0 + (slot ^ 1)));
+                }
+                LoadPanels(b, col, ldb, rows, c + 1);
+            }
+            WaitFlag<HardEvent::MTE2_V>(static_cast<event_t>(EVENT_ID0 + slot));
+            Cast(wf, ubBuf_.Get<bfloat16_t>()[slot * 7 * 16 * CGB], RoundMode::CAST_NONE, 7 * 16 * CGB);
+            Cast(xf, ubBuf_.Get<bfloat16_t>()[112 * 512 + slot * 7 * 16 * 4], RoundMode::CAST_NONE, rows * 7 * 16);
+            SetFlag<HardEvent::V_MTE2>(static_cast<event_t>(EVENT_ID0 + slot));
+            PipeBarrier<PIPE_V>();
+            for (int32_t r = 0; r < rows; ++r) {
+                Brcb(bc[r * 8], xf[r * 112], static_cast<uint8_t>(14), bp);
+            }
+            PipeBarrier<PIPE_V>();
+            for (int32_t k = 0; k < 16; ++k) {
+                // One repeat per independent panel, with a 16x64 FP32
+                // weight stride (128 blocks) and one broadcast scalar per row.
+                for (int32_t r = 0; r < rows; ++r) {
+                    MulAddDst(sums[r * CGB], wf[k * CGB], bc[(k * rows + r) * 8],
+                              static_cast<uint64_t>(64), static_cast<uint8_t>(7), mp);
+                }
+                PipeBarrier<PIPE_V>();
+            }
+        }
+        WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+        for (int32_t j = 1; j < 7; ++j) {
+            Add(sums, sums, sums[j * tile], tile);
+            PipeBarrier<PIPE_V>();
+        }
+        LocalTensor<bfloat16_t> result = ubBuf_.Get<bfloat16_t>()[defer_ ? 146 * 512 + pending_ : 0];
+        Cast(result, sums, RoundMode::CAST_RINT, tile);
+        PipeBarrier<PIPE_ALL>();
+        if (defer_) {
+            pending_ += tile;
+        } else {
+            DataCopyParams cp;
+            cp.blockCount = static_cast<uint16_t>(rows);
+            cp.blockLen = 4;
+            cp.srcStride = 0;
+            cp.dstStride = static_cast<uint16_t>((ldc - CGB) / 16);
+            DataCopy(dst[offset], result, cp);
+            PipeBarrier<PIPE_ALL>();
+        }
+    }
+
     __aicore__ inline void GemmSeq(
         const GlobalTensor<bfloat16_t>& aGm, int64_t aRow0, int64_t aCol0, int64_t lda,
         const GlobalTensor<bfloat16_t>& bGm, int64_t bCol0, int64_t ldb,
         const GlobalTensor<bfloat16_t>& cGm, int64_t cRow0, int64_t cCol0, int64_t ldc,
         int32_t rows, int32_t kTotal)
     {
+        if (t_ <= 4 && kTotal == 7168) {
+            ProjectPanels(bGm, bCol0, ldb, rows, cGm, cRow0 * ldc + cCol0, ldc);
+            return;
+        }
         const int32_t depth = ChunkDepth(rows);
         // Brcb needs eight-row alignment. Accumulate only live rows.
         const int32_t rpad = (rows + 7) & ~7;
