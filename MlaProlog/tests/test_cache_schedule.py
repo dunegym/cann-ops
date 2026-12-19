@@ -10,6 +10,20 @@ def blocks(t, limit=96):
 
 
 class CacheSchedule(unittest.TestCase):
+    def test_strided_broadcast(self):
+        for rows in range(1, 17):
+            depth = 64
+            pad = (rows + 7) // 8 * 8
+            size = pad * 64 * 6 + depth * rows * 32 + 12 * depth * (64 + pad) + 4 * pad * depth
+            self.assertLessEqual(size, 104 * 1024)
+            blocks = [None] * (rows * depth)
+            for r in range(rows):
+                for repeat in range(depth // 8):
+                    for lane in range(8):
+                        block = r + repeat * (8 * rows) + lane * rows
+                        blocks[block] = (r, repeat * 8 + lane)
+            self.assertEqual(blocks, [(r, k) for k in range(depth) for r in range(rows)])
+
     def test_vector_chunk_depth(self):
         for rows in range(1, 65):
             pad = (rows + 7) // 8 * 8

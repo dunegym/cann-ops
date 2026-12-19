@@ -567,11 +567,16 @@ private:
         // Brcb needs eight-row alignment. Accumulate only live rows.
         const int32_t rpad = (rows + 7) & ~7;
         const int32_t accElems = rpad * CGB;
-        BuildTransposeIdx(rpad);
+        // Broadcast each short row directly into K-major blocks. At 16 rows
+        // and depth 64 this layout ends at 102 KiB, below the flags.
+        const bool strided = rows <= 16;
+        if (!strided) {
+            BuildTransposeIdx(rpad);
+        }
 
         const int32_t offAcc = 0;
         const int32_t offXbc = offAcc + accElems * 4;
-        const int32_t offOut = offXbc + 8 * rpad * 8 * 4;
+        const int32_t offOut = offXbc + (strided ? depth * rows : 8 * rpad) * 8 * 4;
         const int32_t offWb = offOut + accElems * 2;
         const int32_t offWf = offWb + 2 * depth * CGB * 2;
         const int32_t offXb = offWf + 2 * depth * CGB * 4;
@@ -609,8 +614,8 @@ private:
         ap.src0RepStride = 8;
         ap.src1RepStride = 8;
         BrcbRepeatParams bp;                    // 8 scalars -> 8 blocks
-        bp.dstBlkStride = 1;
-        bp.dstRepStride = 8;
+        bp.dstBlkStride = strided ? static_cast<uint8_t>(rows) : 1;
+        bp.dstRepStride = strided ? static_cast<uint8_t>(rows * 8) : 8;
 
         Duplicate(acc, 0.0f, rows * CGB);
         Duplicate(pan, 0.0f, rows * CGB);
@@ -634,9 +639,15 @@ private:
             const LocalTensor<float>& wf = (cur == 0) ? wf0 : wf1;
             const LocalTensor<float>& xf = (cur == 0) ? xf0 : xf1;
             Cast(wf, wb, RoundMode::CAST_NONE, depth * CGB);
-            Cast(xf, xb, RoundMode::CAST_NONE, rpad * depth);
+            Cast(xf, xb, RoundMode::CAST_NONE, rows * depth);
             PipeBarrier<PIPE_V>();
-            Gather(xT, xf, idx, 0, rpad * depth);
+            if (strided) {
+                for (int32_t r = 0; r < rows; ++r) {
+                    Brcb(xbc[r * 8], xf[r * depth], static_cast<uint8_t>(depth / 8), bp);
+                }
+            } else {
+                Gather(xT, xf, idx, 0, rpad * depth);
+            }
             PipeBarrier<PIPE_V>();
             SetFlag<HardEvent::V_MTE2>(static_cast<event_t>(EVENT_ID0 + cur));
             // K is 7168, 1536 or D (64/128/256). Panel sizes are 1024,
@@ -650,12 +661,14 @@ private:
             }
             // Eight consecutive K rows share one broadcast. At most 64 repeats.
             for (int32_t kk = 0; kk < depth; kk += 8) {
-                Brcb(xbc, xT[kk * rpad], static_cast<uint8_t>(rpad), bp);
-                PipeBarrier<PIPE_V>();
+                if (!strided) {
+                    Brcb(xbc, xT[kk * rpad], static_cast<uint8_t>(rpad), bp);
+                    PipeBarrier<PIPE_V>();
+                }
                 // BF16 products fit in fp32 for the specified range. Preserve K order.
                 #pragma unroll
                 for (int32_t j = 0; j < 8; ++j) {
-                    MulAddDst(pan, wf[(kk + j) * CGB], xbc[j * rpad * 8],
+                    MulAddDst(pan, wf[(kk + j) * CGB], xbc[(strided ? (kk + j) * rows : j * rpad) * 8],
                               static_cast<uint64_t>(64), static_cast<uint8_t>(rows), mp);
                     PipeBarrier<PIPE_V>();
                 }
