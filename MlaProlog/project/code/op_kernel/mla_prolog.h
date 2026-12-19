@@ -557,6 +557,21 @@ private:
         return rem;
     }
 
+    // Keep broadcast strides and repeat counts constant in the short-row hot loop.
+    template <int32_t Rows>
+    __aicore__ inline void AccumulateShort(LocalTensor<float> pan, LocalTensor<float> wf,
+                                            LocalTensor<float> xbc, int32_t depth, BinaryRepeatParams mp)
+    {
+        for (int32_t kk = 0; kk < depth; kk += 16) {
+            #pragma unroll
+            for (int32_t j = 0; j < 16; ++j) {
+                MulAddDst(pan, wf[(kk + j) * CGB], xbc[(kk + j) * Rows * 8],
+                          static_cast<uint64_t>(64), static_cast<uint8_t>(Rows), mp);
+                PipeBarrier<PIPE_V>();
+            }
+        }
+    }
+
     __aicore__ inline void GemmSeq(
         const GlobalTensor<bfloat16_t>& aGm, int64_t aRow0, int64_t aCol0, int64_t lda,
         const GlobalTensor<bfloat16_t>& bGm, int64_t bCol0, int64_t ldb,
@@ -658,6 +673,18 @@ private:
                 Duplicate(pan, 0.0f, rows * CGB);
                 PipeBarrier<PIPE_V>();
                 panelEnd += PanelLen(ci * depth, kTotal);
+            }
+            if (rows == 1) {
+                AccumulateShort<1>(pan, wf, xbc, depth, mp);
+                continue;
+            }
+            if (rows == 2) {
+                AccumulateShort<2>(pan, wf, xbc, depth, mp);
+                continue;
+            }
+            if (rows == 4) {
+                AccumulateShort<4>(pan, wf, xbc, depth, mp);
+                continue;
             }
             // Eight consecutive K rows share one broadcast. At most 64 repeats.
             for (int32_t kk = 0; kk < depth; kk += 8) {
@@ -1033,7 +1060,6 @@ constexpr uint16_t F_LOCAL = 8;                  // probe: mode-0 round trip of 
 constexpr uint16_t F_PEER = 5;                  // vector sub-block 0 <-> 1 (mode 1 only): my part of a task is done
 
 // UB layout (bytes)
-constexpr int32_t OFF_UNIT = 0;                 // 512 floats 2^(e - 150), indexed by sign bit and exponent field
 constexpr int32_t OFF_PW = 2 * 1024;            // index tables of the pairwise sums (7 KB)
 constexpr int32_t OFF_ROPE = 9 * 1024;          // RoPE interleave table
 constexpr int32_t OFF_ZERO = 9 * 1024 + 256;    // 64 zero uint16 (bit copy of the bf16 strips)
@@ -1994,15 +2020,6 @@ private:
         LocalTensor<int32_t> e1 = Wi(W_T1);
         LocalTensor<int32_t> e2 = Wi(W_T2);
         LocalTensor<uint16_t> cst16 = Wi(W_CST).ReinterpretCast<uint16_t>();
-        // unit[s * 256 + e] = 2^(e - 150): the float with exponent field e, scaled by 2^-23
-        Duplicate(cst16, static_cast<uint16_t>(0xFF), 1024);
-        CreateVecIndex(e0, 0, 512);
-        PipeBarrier<PIPE_V>();
-        And(e1.ReinterpretCast<uint16_t>(), e0.ReinterpretCast<uint16_t>(), cst16, 1024);
-        PipeBarrier<PIPE_V>();
-        ShiftLeft(e2, e1, static_cast<int32_t>(23), 512);
-        PipeBarrier<PIPE_V>();
-        Muls(Ub()[OFF_UNIT].ReinterpretCast<float>(), e2.ReinterpretCast<float>(), 1.1920928955078125e-7f, 512);
         // idxA[r * 4 + j] = (r * 8 + 2j) * 4 = (e >> 2) * 32 + (e & 3) * 8, e = r * 4 + j, r < 128
         CreateVecIndex(e0, 0, 512);
         ShiftRight(e1, e0, static_cast<int32_t>(2), 512);
@@ -2090,16 +2107,13 @@ private:
     __aicore__ inline void BandTest(int32_t n, int32_t np, bool slope, const LocalTensor<uint8_t>& mask)
     {
         LocalTensor<float> piece = Wf(W_PIECE);
-        LocalTensor<uint32_t> t0 = Wu(W_T0);
-        LocalTensor<uint32_t> t1 = Wu(W_T1);
-        LocalTensor<uint32_t> t2 = Wu(W_T2);
-        LocalTensor<uint32_t> t3 = Wu(W_T3);
+        LocalTensor<uint32_t> high = Wu(W_T1);
+        LocalTensor<uint32_t> base = Wu(W_T2);
         LocalTensor<float> t0f = Wf(W_T0);
         LocalTensor<float> t1f = Wf(W_T1);
         LocalTensor<float> t2f = Wf(W_T2);
         LocalTensor<float> t3f = Wf(W_T3);
         LocalTensor<float> t4 = Wf(W_T4);
-        LocalTensor<float> unit = Ub()[OFF_UNIT].ReinterpretCast<float>();
         if (np != n) {
             Duplicate(piece[n], 2.0f, np - n);     // far from every boundary
             PipeBarrier<PIPE_V>();
@@ -2111,42 +2125,35 @@ private:
         for (int32_t b = 0; b < np; b += SB) {
             const int32_t cnt = (np - b >= SB) ? SB : (np - b);
             LocalTensor<uint32_t> bits = piece[b].ReinterpretCast<uint32_t>();
-            ShiftRight(t1, bits, static_cast<uint32_t>(23), cnt);       // sign bit + exponent field
-            Abs(t4, piece[b], cnt);                                     // |v|
+            // The midpoint has the same upper 16 bits as the FP32 value
+            // and lower bits 0x8000. Subtract before taking the magnitude.
+            ShiftRight(high, bits, static_cast<uint32_t>(16), cnt);
+            Abs(t4, piece[b], cnt);
             PipeBarrier<PIPE_V>();
-            ShiftLeft(t2, bits, static_cast<uint32_t>(16), cnt);
-            ShiftLeft(t3, t1, static_cast<uint32_t>(2), cnt);           // byte offset into the unit table
+            ShiftLeft(base, high, static_cast<uint32_t>(16), cnt);
+            Muls(t3f, t4, slope ? bandSlope_ : 6.0e-6f, cnt);
             PipeBarrier<PIPE_V>();
-            ShiftRight(t0, t2, static_cast<uint32_t>(16), cnt);         // the low 16 bits, zero extended
-            Gather(t1f, unit, t3, 0, cnt);                              // 2^(e - 150)
-            PipeBarrier<PIPE_V>();
-            Cast(t2f, t0.ReinterpretCast<int32_t>(), RoundMode::CAST_NONE, cnt);
-            PipeBarrier<PIPE_V>();
-            Adds(t2f, t2f, -32768.0f, cnt);                             // low - 0x8000, exact in fp32
-            PipeBarrier<PIPE_V>();
-            Abs(t2f, t2f, cnt);                                         // |low - 0x8000|
-            PipeBarrier<PIPE_V>();
-            Mul(t0f, t2f, t1f, cnt);                                    // distance to the rounding boundary
-            PipeBarrier<PIPE_V>();
+            Adds(t1f.ReinterpretCast<int32_t>(), base.ReinterpretCast<int32_t>(), 32768, cnt);
             if (slope) {
-                // width = clamp(B0 + slope * (|v| - v0), B0, Bmax)
-                Muls(t3f, t4, bandSlope_, cnt);
-                PipeBarrier<PIPE_V>();
-                Adds(t2f, t3f, bandB0_ - bandSlope_ * bandV0_, cnt);
                 Duplicate(Wf(W_BND0), bandB0_, cnt);
                 Duplicate(Wf(W_BND1), bandBmax_, cnt);
-                PipeBarrier<PIPE_V>();
+            }
+            PipeBarrier<PIPE_V>();
+            Sub(t0f, piece[b], t1f, cnt);
+            if (slope) {
+                Adds(t2f, t3f, bandB0_ - bandSlope_ * bandV0_, cnt);
+            } else {
+                Min(t3f, t3f, Wf(W_BND0), cnt);
+            }
+            PipeBarrier<PIPE_V>();
+            Abs(t0f, t0f, cnt);
+            if (slope) {
                 Max(t4, t2f, Wf(W_BND0), cnt);
                 PipeBarrier<PIPE_V>();
                 Min(t4, t4, Wf(W_BND1), cnt);
                 PipeBarrier<PIPE_V>();
                 Compare(mask[b / 8], t0f, t4, CMPMODE::LT, cnt);
             } else {
-                // Bound the correction band by magnitude to avoid spending a full
-                // replay on BF16 differences close to zero.
-                Muls(t3f, t4, 6.0e-6f, cnt);
-                PipeBarrier<PIPE_V>();
-                Min(t3f, t3f, Wf(W_BND0), cnt);
                 PipeBarrier<PIPE_V>();
                 Compare(mask[b / 8], t0f, t3f, CMPMODE::LT, cnt);
             }
