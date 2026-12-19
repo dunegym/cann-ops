@@ -308,7 +308,7 @@ static ge::graphStatus MlaPrologTilingFunc(gert::TilingContext* context)
         tiling->wsMat4Off = 0;
         tiling->wsMat2Off = 0;
         currentWorkspace[0] = (t < fxMinT && nHeads == 1 && d <= 128) ? 512 : 768 * 1024;
-        if (usedAic >= 17 && he == 7168 && (t % 8) == 0) {
+        if (usedAic >= 17 && t >= 32 && he == 7168 && (t % 8) == 0) {
             // Each AIV owns one 64-column tile. Sixteen strip rings use
             // Query and the seventeenth uses the start of Query RoPE.
             tiling->cubeFront = 1;
