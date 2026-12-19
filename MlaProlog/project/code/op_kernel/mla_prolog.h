@@ -61,6 +61,20 @@ __aicore__ inline float DivExact(float value, int32_t n)
 {
     const uint32_t bits = BitsOf(value);
     const int32_t exp = static_cast<int32_t>((bits >> 23) & 0xFF);
+    if (bits == 0) {
+        return 0.0f;
+    }
+    if (n == 512 && exp > 9) {
+        return FloatOf(bits - (9u << 23));
+    }
+    if (n == 1536 && exp > 11) {
+        // Normalize the mantissa before dividing by 3. Remainders 0, 1
+        // round down and 2 rounds up, so an exact halfway case is impossible.
+        const uint32_t m = (bits & 0x7fffffu) | (1u << 23);
+        const uint32_t shift = m >= (3u << 22) ? 1 : 2;
+        const uint32_t rounded = ((m << shift) + 1) / 3;
+        return FloatOf(((exp - 10u - shift) << 23) + rounded);
+    }
     const uint64_t mant = static_cast<uint64_t>((bits & 0x7FFFFF) | (1u << 23));
     const uint64_t q = (mant << 27) / static_cast<uint64_t>(n);     // value / n = q * 2^(exp - 177), q in [2^27, 2^51)
     int32_t top = 51;
@@ -82,46 +96,69 @@ __aicore__ inline float DivExact(float value, int32_t n)
     return FloatOf((static_cast<uint32_t>(e) << 23) | static_cast<uint32_t>(m & 0x7FFFFF));
 }
 
-// fl32(sqrt(value)) of a positive normal float, rounded to nearest even: floor(sqrt(A * 2^38)) by binary search
-// with A * 4^k == value and A < 2^25, which leaves 31 significant bits plus a sticky remainder.
+// Normalize the square root to 24 bits. The exact midpoint squared is
+// r*r + r + 1/4, so an integer remainder > r rounds the root up.
 __aicore__ inline float SqrtExact(float value)
 {
     const uint32_t bits = BitsOf(value);
-    const int32_t exp = static_cast<int32_t>((bits >> 23) & 0xFF);
-    const uint64_t mant = static_cast<uint64_t>((bits & 0x7FFFFF) | (1u << 23));
-    const int32_t e = exp - 150;
-    const int32_t k = e >> 1;                              // floor(e / 2)
-    const uint64_t big = (e & 1) != 0 ? (mant << 1) : mant;
-    const uint64_t num = big << 38;
-    uint64_t lo = 1ull << 30;
-    uint64_t hi = 1ull << 32;
-    while (hi - lo > 1) {
-        const uint64_t mid = (lo + hi) >> 1;
-        if (mid * mid <= num) {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
+    if (bits == 0) {
+        return 0.0f;
     }
-    const uint64_t root = lo;                              // floor(sqrt(A) * 2^19), in [2^30.5, 2^31.5)
-    const bool sticky = root * root < num;
-    int32_t top = 31;
-    while (((root >> top) & 1) == 0) {
-        --top;
+    const int32_t e = static_cast<int32_t>(bits >> 23) - 127;
+    const uint64_t mant = (bits & 0x7fffffu) | (1u << 23);
+    const uint64_t num = mant << (23 + (e & 1));
+    uint64_t root = 1u << 23;
+    #pragma unroll
+    for (int32_t i = 22; i >= 0; --i) {
+        const uint64_t trial = root | (1u << i);
+        root = trial * trial <= num ? trial : root;
     }
-    const int32_t shift = top - 23;                        // 7 or 8
-    uint64_t m = root >> shift;
-    const uint64_t rem = root & ((1ull << shift) - 1);
-    const uint64_t half = 1ull << (shift - 1);
-    if (rem > half || (rem == half && (((m & 1) != 0) || sticky))) {
-        ++m;
-    }
-    int32_t c = top - 19 + k;                              // sqrt(value) = m / 2^23 * 2^c
-    if (m == (1ull << 24)) {
-        m >>= 1;
-        ++c;
-    }
-    return FloatOf((static_cast<uint32_t>(c + 127) << 23) | static_cast<uint32_t>(m & 0x7FFFFF));
+    root += num - root * root > root;
+    return FloatOf((static_cast<uint32_t>((e >> 1) + 126) << 23) + static_cast<uint32_t>(root));
+}
+
+// Both kernels use the same compensated quotient. Issue independent operations
+// together, preserving the order of the four partial products in the residual.
+__aicore__ inline void DivideRms(LocalTensor<float> xF, LocalTensor<float> vecS, LocalTensor<float> vecSplit,
+                                 LocalTensor<float> q0, LocalTensor<float> qHi, LocalTensor<float> qLo,
+                                 LocalTensor<float> dHi, LocalTensor<float> dLo, LocalTensor<float> prod,
+                                 LocalTensor<float> t, LocalTensor<float> u, LocalTensor<float> corr,
+                                 LocalTensor<float> out, int32_t n)
+{
+    Div(q0, xF, vecS, n);
+    Mul(dHi, vecS, vecSplit, n);
+    PipeBarrier<PIPE_V>();
+    Mul(qHi, q0, vecSplit, n);
+    Sub(dLo, dHi, vecS, n);
+    Mul(prod, q0, vecS, n);
+    PipeBarrier<PIPE_V>();
+    Sub(qLo, qHi, q0, n);
+    Sub(dHi, dHi, dLo, n);
+    PipeBarrier<PIPE_V>();
+    Sub(qHi, qHi, qLo, n);
+    Sub(dLo, vecS, dHi, n);
+    PipeBarrier<PIPE_V>();
+    Sub(qLo, q0, qHi, n);
+    Mul(t, qHi, dHi, n);
+    Mul(u, qHi, dLo, n);
+    PipeBarrier<PIPE_V>();
+    Sub(t, t, prod, n);
+    Mul(corr, qLo, dHi, n);
+    Mul(out, qLo, dLo, n);
+    PipeBarrier<PIPE_V>();
+    Add(t, t, u, n);
+    PipeBarrier<PIPE_V>();
+    Add(t, t, corr, n);
+    Sub(u, xF, prod, n);
+    PipeBarrier<PIPE_V>();
+    Add(t, t, out, n);
+    PipeBarrier<PIPE_V>();
+    Sub(u, u, t, n);
+    PipeBarrier<PIPE_V>();
+    Div(corr, u, vecS, n);
+    PipeBarrier<PIPE_V>();
+    Add(out, q0, corr, n);
+    PipeBarrier<PIPE_V>();
 }
 
 class MlaPrologKernel {
@@ -799,50 +836,7 @@ private:
         Duplicate(vecS, rms, n);
         Duplicate(vecSplit, 4097.0f, n);
         PipeBarrier<PIPE_V>();
-        Div(q0, xF, vecS, n);// approximate quotient
-        PipeBarrier<PIPE_V>();
-        Mul(qHi, q0, vecSplit, n);// Dekker split of q0 into 12-bit halves: p = C * q0, hi = p - (p - q0)
-        PipeBarrier<PIPE_V>();
-        Sub(qLo, qHi, q0, n);
-        PipeBarrier<PIPE_V>();
-        Sub(qHi, qHi, qLo, n);
-        PipeBarrier<PIPE_V>();
-        Sub(qLo, q0, qHi, n);
-        PipeBarrier<PIPE_V>();
-        Mul(dHi, vecS, vecSplit, n);// the same split of rms
-        PipeBarrier<PIPE_V>();
-        Sub(dLo, dHi, vecS, n);
-        PipeBarrier<PIPE_V>();
-        Sub(dHi, dHi, dLo, n);
-        PipeBarrier<PIPE_V>();
-        Sub(dLo, vecS, dHi, n);
-        PipeBarrier<PIPE_V>();
-        Mul(prod, q0, vecS, n);// fl(q0 * rms)
-        PipeBarrier<PIPE_V>();
-        Mul(t, qHi, dHi, n);// exact partial products
-        PipeBarrier<PIPE_V>();
-        Sub(t, t, prod, n);
-        PipeBarrier<PIPE_V>();
-        Mul(u, qHi, dLo, n);
-        PipeBarrier<PIPE_V>();
-        Add(t, t, u, n);
-        PipeBarrier<PIPE_V>();
-        Mul(u, qLo, dHi, n);
-        PipeBarrier<PIPE_V>();
-        Add(t, t, u, n);
-        PipeBarrier<PIPE_V>();
-        Mul(u, qLo, dLo, n);
-        PipeBarrier<PIPE_V>();
-        Add(t, t, u, n);// t = q0 * rms - prod
-        PipeBarrier<PIPE_V>();
-        Sub(u, xF, prod, n);// exact: prod is within an ulp of x
-        PipeBarrier<PIPE_V>();
-        Sub(u, u, t, n);// r = x - q0 * rms
-        PipeBarrier<PIPE_V>();
-        Div(corr, u, vecS, n);
-        PipeBarrier<PIPE_V>();
-        Add(out, q0, corr, n);// correctly rounded quotient, exact ties excepted
-        PipeBarrier<PIPE_V>();
+        NsMlaProlog::DivideRms(xF, vecS, vecSplit, q0, qHi, qLo, dHi, dLo, prod, t, u, corr, out, n);
         Mul(out, out, gF, n);
         PipeBarrier<PIPE_V>();
         Cast(xB, out, RoundMode::CAST_RINT, n);
@@ -1131,72 +1125,8 @@ __aicore__ inline int32_t PanelLen(int32_t k, int32_t kTotal)
     return rem;
 }
 
-// fl32(value / n) of a positive normal float, rounded to nearest even by integer arithmetic.
-__aicore__ inline float DivExact(float value, int32_t n)
-{
-    const uint32_t bits = BitsOf(value);
-    const int32_t exp = static_cast<int32_t>((bits >> 23) & 0xFF);
-    const uint64_t mant = static_cast<uint64_t>((bits & 0x7FFFFF) | (1u << 23));
-    const uint64_t q = (mant << 27) / static_cast<uint64_t>(n);
-    int32_t top = 51;
-    while (((q >> top) & 1) == 0) {
-        --top;
-    }
-    const int32_t shift = top - 23;
-    uint64_t m = q >> shift;
-    const uint64_t rem = q & ((1ull << shift) - 1);
-    const uint64_t half = 1ull << (shift - 1);
-    if (rem > half || (rem == half && (m & 1) != 0)) {
-        ++m;
-    }
-    int32_t e = exp + shift - 27;
-    if (m == (1ull << 24)) {
-        m >>= 1;
-        ++e;
-    }
-    return FloatOf((static_cast<uint32_t>(e) << 23) | static_cast<uint32_t>(m & 0x7FFFFF));
-}
-
-// fl32(sqrt(value)) of a positive normal float, rounded to nearest even.
-__aicore__ inline float SqrtExact(float value)
-{
-    const uint32_t bits = BitsOf(value);
-    const int32_t exp = static_cast<int32_t>((bits >> 23) & 0xFF);
-    const uint64_t mant = static_cast<uint64_t>((bits & 0x7FFFFF) | (1u << 23));
-    const int32_t e = exp - 150;
-    const int32_t k = e >> 1;
-    const uint64_t big = (e & 1) != 0 ? (mant << 1) : mant;
-    const uint64_t num = big << 38;
-    uint64_t lo = 1ull << 30;
-    uint64_t hi = 1ull << 32;
-    while (hi - lo > 1) {
-        const uint64_t mid = (lo + hi) >> 1;
-        if (mid * mid <= num) {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    const uint64_t root = lo;
-    const bool sticky = root * root < num;
-    int32_t top = 31;
-    while (((root >> top) & 1) == 0) {
-        --top;
-    }
-    const int32_t shift = top - 23;
-    uint64_t m = root >> shift;
-    const uint64_t rem = root & ((1ull << shift) - 1);
-    const uint64_t half = 1ull << (shift - 1);
-    if (rem > half || (rem == half && (((m & 1) != 0) || sticky))) {
-        ++m;
-    }
-    int32_t c = top - 19 + k;
-    if (m == (1ull << 24)) {
-        m >>= 1;
-        ++c;
-    }
-    return FloatOf((static_cast<uint32_t>(c + 127) << 23) | static_cast<uint32_t>(m & 0x7FFFFF));
-}
+using NsMlaProlog::DivExact;
+using NsMlaProlog::SqrtExact;
 
 class MlaPrologFx {
 public:
@@ -2875,50 +2805,7 @@ private:
         Gather(gF, gF, TableU(OFF_CI), 0, n);         // gamma of every column
         Gather(vecS, rmsRows, TableU(OFF_RI), 0, n);  // rms of every row
         PipeBarrier<PIPE_V>();
-        Div(q0, xF, vecS, n);                         // approximate quotient
-        PipeBarrier<PIPE_V>();
-        Mul(qHi, q0, vecSplit, n);                    // Dekker split of q0 into 12-bit halves
-        PipeBarrier<PIPE_V>();
-        Sub(qLo, qHi, q0, n);
-        PipeBarrier<PIPE_V>();
-        Sub(qHi, qHi, qLo, n);
-        PipeBarrier<PIPE_V>();
-        Sub(qLo, q0, qHi, n);
-        PipeBarrier<PIPE_V>();
-        Mul(dHi, vecS, vecSplit, n);                  // the same split of rms
-        PipeBarrier<PIPE_V>();
-        Sub(dLo, dHi, vecS, n);
-        PipeBarrier<PIPE_V>();
-        Sub(dHi, dHi, dLo, n);
-        PipeBarrier<PIPE_V>();
-        Sub(dLo, vecS, dHi, n);
-        PipeBarrier<PIPE_V>();
-        Mul(prod, q0, vecS, n);                       // fl(q0 * rms)
-        PipeBarrier<PIPE_V>();
-        Mul(t, qHi, dHi, n);                          // exact partial products
-        PipeBarrier<PIPE_V>();
-        Sub(t, t, prod, n);
-        PipeBarrier<PIPE_V>();
-        Mul(u, qHi, dLo, n);
-        PipeBarrier<PIPE_V>();
-        Add(t, t, u, n);
-        PipeBarrier<PIPE_V>();
-        Mul(u, qLo, dHi, n);
-        PipeBarrier<PIPE_V>();
-        Add(t, t, u, n);
-        PipeBarrier<PIPE_V>();
-        Mul(u, qLo, dLo, n);
-        PipeBarrier<PIPE_V>();
-        Add(t, t, u, n);                              // t = q0 * rms - prod
-        PipeBarrier<PIPE_V>();
-        Sub(u, xF, prod, n);                          // exact: prod is within an ulp of x
-        PipeBarrier<PIPE_V>();
-        Sub(u, u, t, n);                              // r = x - q0 * rms
-        PipeBarrier<PIPE_V>();
-        Div(corr, u, vecS, n);
-        PipeBarrier<PIPE_V>();
-        Add(out, q0, corr, n);                        // correctly rounded quotient
-        PipeBarrier<PIPE_V>();
+        NsMlaProlog::DivideRms(xF, vecS, vecSplit, q0, qHi, qLo, dHi, dLo, prod, t, u, corr, out, n);
         Mul(out, out, gF, n);
         PipeBarrier<PIPE_V>();
         Cast(oB, out, RoundMode::CAST_RINT, n);
