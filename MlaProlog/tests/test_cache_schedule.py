@@ -100,7 +100,7 @@ class CacheSchedule(unittest.TestCase):
 
     def test_narrow_projection(self):
         for heads in (1, 2, 4):
-            for t in range(1, 48):
+            for t in range(1, 65):
                 capacity = t * heads * 512
                 if capacity < 1536:
                     continue
@@ -114,8 +114,8 @@ class CacheSchedule(unittest.TestCase):
                 for cores in (24, 32, 40, 48):
                     for core in range(cores):
                         groups = list(range(core, 33, cores))
-                        self.assertLessEqual(146 * 1024 + len(groups) * t * 128, 160 * 1024)
-                        self.assertLessEqual(160 * 1024 + t * 128, 176 * 1024 - 512)
+                        self.assertLessEqual(146 * 1024 + len(groups) * t * 128, 162 * 1024)
+                        self.assertLessEqual(162 * 1024 + t * 128, 176 * 1024 - 512)
                         for i, group in enumerate(groups):
                             self.assertEqual(i, group // cores)
                         self.assertLessEqual(len(range(core, heads * 8, cores)), 2)

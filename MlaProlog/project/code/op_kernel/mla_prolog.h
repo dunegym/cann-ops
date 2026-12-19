@@ -329,8 +329,8 @@ private:
         }
     }
 
-    // [146,158) KiB holds up to two S1/S4 tiles. [160,166) holds
-    // the S2 slice accumulated across batches. All three fit for T<48.
+    // [146,162) KiB holds up to two S1/S4 tiles. [162,170) holds
+    // the S2 slice accumulated across batches. All three fit for T<=64.
     __aicore__ inline void NarrowProjection()
     {
         defer_ = true;
@@ -338,14 +338,14 @@ private:
         StageMatmul1And4();
         SyncVectors();
         LocalTensor<bfloat16_t> first = ubBuf_.Get<bfloat16_t>()[146 * 512];
-        LocalTensor<bfloat16_t> second = ubBuf_.Get<bfloat16_t>()[160 * 512];
+        LocalTensor<bfloat16_t> second = ubBuf_.Get<bfloat16_t>()[162 * 512];
         const int32_t batch = static_cast<int32_t>(t_ * nHeads_ / 3);
         const int64_t cols = nHeads_ * (d_ + dr_);
         const int32_t col = aivIdx_ * CGB;
         DataCopyParams cp;
         cp.blockLen = 4;
         cp.srcStride = 0;
-        pending_ = 14 * 512;
+        pending_ = 16 * 512;
         for (int32_t start = 0; start < t_; start += batch) {
             const int32_t rows = t_ - start < batch ? static_cast<int32_t>(t_) - start : batch;
             if (col < hcq_) {

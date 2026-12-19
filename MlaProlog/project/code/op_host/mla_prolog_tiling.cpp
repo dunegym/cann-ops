@@ -99,7 +99,7 @@ static ge::graphStatus MlaPrologTilingFunc(gert::TilingContext* context)
                 ((hckv + dr) % 64 == 0) && (d % 64 == 0) && ((d + dr) % 64 == 0) && (hckv % 128 == 0);
     // The direct FIX output and grouped correction lower the Cube crossover.
     const int64_t fxMinT = 48;
-    if (t < fxMinT) {
+    if (t < fxMinT || (t <= 64 && nHeads <= 4 && usedAic >= 12 && hckv == 512 && dr == 64 && hcq == 1536 && d <= 256)) {
         fast = false;
     }
     if (fast) {
@@ -296,13 +296,13 @@ static ge::graphStatus MlaPrologTilingFunc(gert::TilingContext* context)
     }
     // For narrow outputs, stage 64-column slices in each vector core.
     // At least one complete S1 row must fit in Query.
-    if (tiling->wsMat1Off != 0 && t > 0 && t < 48 && t * rowWidth >= hcq &&
+    if (tiling->wsMat1Off != 0 && t > 0 && t <= 64 && t * rowWidth >= hcq &&
         aivs >= 24 && nHeads <= 4 && hckv == 512 && dr == 64 && hcq == 1536 && d <= 256) {
         tiling->wsMat1Off = 0;
         tiling->wsNorm1Off = 0;
         tiling->wsMat4Off = 0;
         tiling->wsMat2Off = 0;
-        currentWorkspace[0] = (nHeads == 1 && d <= 128) ? 512 : 2 * 1024 * 1024;
+        currentWorkspace[0] = (t < fxMinT && nHeads == 1 && d <= 128) ? 512 : 2 * 1024 * 1024;
     }
     context->SetTilingKey(GET_TPL_TILING_KEY(MLAPROLOG_TPL_SCH_MODE_1));
     return ge::GRAPH_SUCCESS;
