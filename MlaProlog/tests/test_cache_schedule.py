@@ -10,6 +10,27 @@ def blocks(t, limit=96):
 
 
 class CacheSchedule(unittest.TestCase):
+    def test_local_s2_rows(self):
+        for cores in (24, 32, 40, 48, 64):
+            for heads in (1, 2):
+                for d in (64, 128):
+                    groups = heads * (d + 64) // 64
+                    workers = cores // (2 * groups)
+                    for t in range(1, min(64, 8 * workers) + 1):
+                        batch = t * heads // 3
+                        if batch == 0:
+                            continue
+                        height = (t + workers - 1) // workers
+                        self.assertLessEqual(104 * 1024 + height * 3072, 128 * 1024)
+                        self.assertLessEqual(4 * 64 * t * groups, 2 * heads * 512 * t)
+                        copied = []
+                        for row in range(0, t, height):
+                            for start in range(0, t, batch):
+                                lo = max(row, start)
+                                hi = min(row + height, start + batch, t)
+                                copied.extend(range(lo, hi))
+                        self.assertEqual(copied, list(range(t)))
+
     def test_split_projection(self):
         for cores in (24, 32, 40, 48, 64):
             for groups in (2, 3, 4, 5, 6, 8, 9, 10, 12):

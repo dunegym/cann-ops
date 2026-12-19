@@ -413,11 +413,16 @@ private:
         const bool upper = split && aivIdx_ >= team;
         const int32_t stripe = (aivIdx_ - (upper ? team : 0)) / groups;
         const int32_t s2Col = (aivIdx_ % groups) * CGB;
-        const int32_t height = ((batch < t_ ? batch : static_cast<int32_t>(t_)) + workers * 8 - 1)
+        // Cache up to eight complete normalized rows in [104,128) KiB.
+        // Only collapse batches when a full FP32 exchange still fits in Query.
+        const bool stage = split && batch < t_ && t_ <= workers * 8 && 2 * cols <= nHeads_ * hckv_;
+        const int32_t height = stage ? static_cast<int32_t>((t_ + workers - 1) / workers) :
+                               ((batch < t_ ? batch : static_cast<int32_t>(t_)) + workers * 8 - 1)
                                / (workers * 8) * 8;
         const int32_t row = stripe * height;
-        for (int32_t start = 0; start < t_; start += batch) {
-            const int32_t rows = t_ - start < batch ? static_cast<int32_t>(t_) - start : batch;
+        for (int32_t pos = 0; pos < t_; pos += batch) {
+            int32_t rows = t_ - pos < batch ? static_cast<int32_t>(t_) - pos : batch;
+            int32_t start = pos;
             if (col < hcq_) {
                 cp.blockCount = static_cast<uint16_t>(rows);
                 cp.dstStride = static_cast<uint16_t>((hcq_ - CGB) / 16);
@@ -428,12 +433,29 @@ private:
                 RmsNormRow(queryGm_, r * hcq_, static_cast<int32_t>(hcq_), gammaCqGm_, epsCq_, queryGm_, r * hcq_);
             }
             SyncVectors();
+            if (stage) {
+                const int32_t lo = start > row ? start : row;
+                const int32_t hi = start + rows < row + height ? start + rows : row + height;
+                if (lo < hi) {
+                    DataCopy(ubBuf_.Get<bfloat16_t>()[104 * 512 + (lo - row) * 1536],
+                             queryGm_[(lo - start) * hcq_], (hi - lo) * 1536);
+                }
+                SyncVectors();
+                if (start + rows < t_) {
+                    continue;
+                }
+                start = 0;
+                rows = static_cast<int32_t>(t_);
+                idxRpad_ = 0;
+            }
             if (row < rows) {
                 hold_ = rows - row < height ? rows - row : height;
                 pending_ = 16 * 512 + (start + row) * CGB;
                 const int32_t k = upper ? 768 : 0;
+                localS2_ = stage;
                 GemmSeq(queryGm_, row, k, hcq_, wUqQrGm_, k * cols + s2Col, cols, queryGm_, 0,
                         s2Col, cols, hold_, split ? 768 : static_cast<int32_t>(hcq_));
+                localS2_ = false;
             }
             if (split) {
                 SyncVectors();
@@ -472,8 +494,9 @@ private:
         StageNorm2Rope2();
         SyncVectors();
         cp.dstStride = static_cast<uint16_t>((cols - CGB) / 16);
-        for (int32_t start = 0; start < t_; start += batch) {
-            const int32_t rows = t_ - start < batch ? static_cast<int32_t>(t_) - start : batch;
+        const int32_t step = stage ? static_cast<int32_t>(t_) : batch;
+        for (int32_t start = 0; start < t_; start += step) {
+            const int32_t rows = t_ - start < step ? static_cast<int32_t>(t_) - start : step;
             if ((!split || upper) && row < rows) {
                 cp.blockCount = static_cast<uint16_t>(rows - row < height ? rows - row : height);
                 DataCopy(queryGm_[(start + row) * cols + s2Col], second[(start + row) * CGB], cp);
@@ -793,7 +816,17 @@ private:
             const LocalTensor<float>& wf = (cur == 0) ? wf0 : wf1;
             const LocalTensor<float>& xf = (cur == 0) ? xf0 : xf1;
             Cast(wf, wb, RoundMode::CAST_NONE, depth * CGB);
-            Cast(xf, xb, RoundMode::CAST_NONE, rows * depth);
+            if (localS2_) {
+                UnaryRepeatParams cast;
+                cast.dstBlkStride = 1;
+                cast.srcBlkStride = 1;
+                cast.dstRepStride = 8;
+                cast.srcRepStride = 96;
+                Cast(xf, ubBuf_.Get<bfloat16_t>()[104 * 512 + aCol0 + ci * 64], RoundMode::CAST_NONE,
+                     static_cast<uint64_t>(64), static_cast<uint8_t>(rows), cast);
+            } else {
+                Cast(xf, xb, RoundMode::CAST_NONE, rows * depth);
+            }
             // The DMA buffers are dead as soon as both casts are issued.
             SetFlag<HardEvent::V_MTE2>(static_cast<event_t>(EVENT_ID0 + cur));
             PipeBarrier<PIPE_V>();
@@ -908,7 +941,9 @@ private:
         xp.blockLen = static_cast<uint16_t>(depth * 2 / 32);
         xp.srcStride = static_cast<uint32_t>((lda - depth) * 2 / 32);
         xp.dstStride = 0;
-        DataCopy(cur == 0 ? xb0 : xb1, aGm[aOff + kc], xp);
+        if (!localS2_) {
+            DataCopy(cur == 0 ? xb0 : xb1, aGm[aOff + kc], xp);
+        }
         DataCopyParams wp;
         wp.blockCount = static_cast<uint16_t>(depth);
         wp.blockLen = static_cast<uint16_t>(CGB * 2 / 32);
@@ -1115,6 +1150,7 @@ private:
     bool reuse_ = false;
     bool splitKr_ = false;
     int32_t hold_ = 0;
+    bool localS2_ = false;
     bool defer_ = false;
     int32_t pending_ = 0;
     TPipe pipe_;
