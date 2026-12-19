@@ -2322,22 +2322,21 @@ private:
     // the chunks of one pass: RCK = 32 k values per chunk.  The bf16 A / B chunks land in single buffers (the load of
     // chunk c + 2 waits for the casts of chunk c + 1) and are cast once; the fp32 A chunk and the fp32
     // B chunk are single buffered (the cast of chunk c + 1 follows the steps of chunk c in the vector pipe).
-    template <int32_t G>
+    template <int32_t G, int32_t lanes = G * 64>
     __aicore__ inline void ReplayChunksF(const GlobalTensor<bfloat16_t>& aGm, int64_t aBase,
                                          const GlobalTensor<bfloat16_t>& bGm, int64_t bBase, int64_t lda, int64_t ldb,
                                          int32_t mCur, int32_t w, int32_t kTotal)
     {
-        // Fit up to sixteen 64-lane repeats in one gather without crossing
-        // the 32-element chunk boundary.
-        constexpr int32_t steps = G == 1 ? 16 : (G == 2 ? 8 : 4);
-        constexpr int32_t lanes = G * 64;
-        for (int32_t j = 1; j < steps; ++j) {
+        // Sparse corrections need only a fraction of a full group. Pack a
+        // complete 32-step chunk whenever it fits within 1024 gather offsets.
+        constexpr int32_t steps = lanes <= 32 ? 32 : (G == 1 ? 16 : (G == 2 ? 8 : 4));
+        for (int32_t j = 1; j < steps; j *= 2) {
             Adds(Wu(W_OFFA + j * lanes * 4).ReinterpretCast<int32_t>(),
-                 Wu(W_OFFA).ReinterpretCast<int32_t>(), j * 4, lanes);
+                 Wu(W_OFFA).ReinterpretCast<int32_t>(), j * 4, j * lanes);
             Adds(Wu(W_OFFB + j * lanes * 4).ReinterpretCast<int32_t>(),
-                 Wu(W_OFFB).ReinterpretCast<int32_t>(), j * w * 4, lanes);
+                 Wu(W_OFFB).ReinterpretCast<int32_t>(), j * w * 4, j * lanes);
+            PipeBarrier<PIPE_V>();
         }
-        PipeBarrier<PIPE_V>();
         const int32_t nChunks = (kTotal + RCK - 1) / RCK;
         LocalTensor<bfloat16_t> ab = Ub()[OFF_WORK + W_AB].ReinterpretCast<bfloat16_t>();
         LocalTensor<bfloat16_t> bb = Ub()[OFF_WORK + W_BB].ReinterpretCast<bfloat16_t>();
@@ -2425,7 +2424,11 @@ private:
         PipeBarrier<PIPE_V>();
 
         if (useF32_) {
-            if (nGroups == 1) {
+            if (laneN_ <= 16) {
+                ReplayChunksF<1, 16>(aGm, aBase, bGm, bBase, lda, ldb, mCur, w, kTotal);
+            } else if (laneN_ <= 32) {
+                ReplayChunksF<1, 32>(aGm, aBase, bGm, bBase, lda, ldb, mCur, w, kTotal);
+            } else if (nGroups == 1) {
                 ReplayChunksF<1>(aGm, aBase, bGm, bBase, lda, ldb, mCur, w, kTotal);
             } else if (nGroups == 2) {
                 ReplayChunksF<2>(aGm, aBase, bGm, bBase, lda, ldb, mCur, w, kTotal);

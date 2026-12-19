@@ -10,6 +10,18 @@ def blocks(t, limit=96):
 
 
 class CacheSchedule(unittest.TestCase):
+    def test_packed_offsets(self):
+        for lanes in (16, 32, 64, 128, 192, 256):
+            steps = 32 if lanes <= 32 else (16 if lanes == 64 else (8 if lanes == 128 else 4))
+            self.assertLessEqual(lanes * steps * 4, 4096)
+            for stride in (4, 256, 384, 512):
+                offsets = [i * 4 for i in range(lanes)]
+                j = 1
+                while j < steps:
+                    offsets += [x + j * stride for x in offsets]
+                    j *= 2
+                self.assertEqual(offsets, [s * stride + i * 4 for s in range(steps) for i in range(lanes)])
+
     def test_kv_tail_schedule(self):
         for cores in (16, 20, 24, 32):
             for blocks in range(1, cores // 5 + 1):
