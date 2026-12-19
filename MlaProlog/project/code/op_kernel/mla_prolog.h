@@ -420,9 +420,9 @@ private:
         const bool upper = split && aivIdx_ >= team;
         const int32_t stripe = (aivIdx_ - (upper ? team : 0)) / groups;
         const int32_t s2Col = (aivIdx_ % groups) * CGB;
-        // Cache up to eight complete normalized rows in [104,128) KiB.
-        // Only collapse batches when a full FP32 exchange still fits in Query.
-        const bool stage = split && batch < t_ && t_ <= workers * 8 && 2 * cols <= nHeads_ * hckv_;
+        // Cache up to sixteen normalized half-rows in [104,128) KiB.
+        // Reuse Query for a second exchange when FP32 panels exceed its width.
+        const bool stage = split && batch < t_ && t_ <= workers * 16;
         const int32_t height = stage ? static_cast<int32_t>((t_ + workers - 1) / workers) :
                                ((batch < t_ ? batch : static_cast<int32_t>(t_)) + workers * 8 - 1)
                                / (workers * 8) * 8;
@@ -444,8 +444,13 @@ private:
                 const int32_t lo = start > row ? start : row;
                 const int32_t hi = start + rows < row + height ? start + rows : row + height;
                 if (lo < hi) {
-                    DataCopy(ubBuf_.Get<bfloat16_t>()[104 * 512 + (lo - row) * 1536],
-                             queryGm_[(lo - start) * hcq_], (hi - lo) * 1536);
+                    DataCopyParams halfRows;
+                    halfRows.blockCount = static_cast<uint16_t>(hi - lo);
+                    halfRows.blockLen = 48;
+                    halfRows.srcStride = 48;
+                    halfRows.dstStride = 0;
+                    DataCopy(ubBuf_.Get<bfloat16_t>()[104 * 512 + (lo - row) * 768],
+                             queryGm_[(lo - start) * hcq_ + (upper ? 768 : 0)], halfRows);
                 }
                 SyncVectors();
                 if (start + rows < t_) {
@@ -467,18 +472,26 @@ private:
             if (split) {
                 SyncVectors();
                 LocalTensor<float> panel = ubBuf_.Get<float>()[OFF_CACHE_IDX / 4];
-                const int32_t base = (s2Col / CGB * rows + row) * CGB;
-                if (!upper && row < rows) {
-                    DataCopy(partialGm_[base], panel, hold_ * CGB);
-                }
-                SyncVectors();
-                if (upper && row < rows) {
-                    LocalTensor<float> lo = ubBuf_.Get<float>();
-                    DataCopy(lo, partialGm_[base], hold_ * CGB);
-                    PipeBarrier<PIPE_ALL>();
-                    Add(lo, lo, panel, hold_ * CGB);
-                    PipeBarrier<PIPE_V>();
-                    Cast(second[(start + row) * CGB], lo, RoundMode::CAST_RINT, hold_ * CGB);
+                const int32_t capacity = stage ? static_cast<int32_t>(nHeads_ * hckv_ / (2 * CGB)) : groups;
+                for (int32_t begin = 0; begin < groups; begin += capacity) {
+                    if (begin > 0) {
+                        SyncVectors();
+                    }
+                    const int32_t group = s2Col / CGB - begin;
+                    const bool active = row < rows && group >= 0 && group < capacity;
+                    const int32_t base = (group * rows + row) * CGB;
+                    if (!upper && active) {
+                        DataCopy(partialGm_[base], panel, hold_ * CGB);
+                    }
+                    SyncVectors();
+                    if (upper && active) {
+                        LocalTensor<float> lo = ubBuf_.Get<float>();
+                        DataCopy(lo, partialGm_[base], hold_ * CGB);
+                        PipeBarrier<PIPE_ALL>();
+                        Add(lo, lo, panel, hold_ * CGB);
+                        PipeBarrier<PIPE_V>();
+                        Cast(second[(start + row) * CGB], lo, RoundMode::CAST_RINT, hold_ * CGB);
+                    }
                 }
             }
             SyncVectors();
@@ -828,8 +841,8 @@ private:
                 cast.dstBlkStride = 1;
                 cast.srcBlkStride = 1;
                 cast.dstRepStride = 8;
-                cast.srcRepStride = 96;
-                Cast(xf, ubBuf_.Get<bfloat16_t>()[104 * 512 + aCol0 + ci * 64], RoundMode::CAST_NONE,
+                cast.srcRepStride = 48;
+                Cast(xf, ubBuf_.Get<bfloat16_t>()[104 * 512 + ci * 64], RoundMode::CAST_NONE,
                      static_cast<uint64_t>(64), static_cast<uint8_t>(rows), cast);
             } else {
                 Cast(xf, xb, RoundMode::CAST_NONE, rows * depth);

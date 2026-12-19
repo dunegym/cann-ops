@@ -30,16 +30,19 @@ class CacheSchedule(unittest.TestCase):
     def test_local_s2_rows(self):
         for cores in (24, 32, 40, 48, 64):
             for heads in (1, 2):
-                for d in (64, 128):
+                for d in (64, 128, 256):
                     groups = heads * (d + 64) // 64
                     workers = cores // (2 * groups)
-                    for t in range(1, min(64, 8 * workers) + 1):
+                    for t in range(1, min(64, 16 * workers) + 1):
                         batch = t * heads // 3
                         if batch == 0:
                             continue
                         height = (t + workers - 1) // workers
-                        self.assertLessEqual(104 * 1024 + height * 3072, 128 * 1024)
-                        self.assertLessEqual(4 * 64 * t * groups, 2 * heads * 512 * t)
+                        self.assertLessEqual(104 * 1024 + height * 1536, 128 * 1024)
+                        capacity = heads * 4
+                        for begin in range(0, groups, capacity):
+                            width = min(groups - begin, capacity)
+                            self.assertLessEqual(4 * 64 * t * width, 2 * heads * 512 * t)
                         copied = []
                         for row in range(0, t, height):
                             for start in range(0, t, batch):
