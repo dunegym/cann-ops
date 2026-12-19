@@ -1,0 +1,56 @@
+--- a/MlaProlog/project/code/op_kernel/mla_prolog.h
++++ b/MlaProlog/project/code/op_kernel/mla_prolog.h
+@@ -446,7 +446,7 @@
+     // following panel's chain is added to the running sum with one rounding.
+     //
+     // Per k step the row scalars x[r, k] are broadcast with Brcb into one 32-byte block per row; a single strided
+-    // Mul + Add then do pan[r, :] += w[k, :] * x[r, k] for all rows (one repeat per row, source-1 block stride 0, so
++    // MulAddDst then does pan[r, :] += w[k, :] * x[r, k] for all rows (one repeat per row, source-1 block stride 0, so
+     // every lane of a repeat reads the same broadcast block). A and B stream through double-buffered chunks of CK
+     // k rows; A is loaded as [row][k] and transposed by a Gather.
+     // ---------------------------------------------------------------------------------------------
+@@ -477,9 +477,8 @@
+         BuildTransposeIdx(rpad);
+
+         const int32_t offAcc = 0;
+-        const int32_t offTmp = offAcc + accElems * 4;
+-        const int32_t offXbc = offTmp + accElems * 4;
+-        const int32_t offOut = offXbc + rpad * 8 * 4;
++        const int32_t offXbc = offAcc + accElems * 4;
++        const int32_t offOut = offXbc + 8 * rpad * 8 * 4;
+         const int32_t offWb = offOut + accElems * 2;
+         const int32_t offWf = offWb + 2 * CK * CGB * 2;
+         const int32_t offXb = offWf + 2 * CK * CGB * 4;
+@@ -489,7 +488,6 @@
+
+         LocalTensor<float> acc = ubBuf_.Get<float>()[offAcc / 4];
+         LocalTensor<float> pan = ubBuf_.Get<float>()[offPan / 4];   // sum of the current panel
+-        LocalTensor<float> tmp = ubBuf_.Get<float>()[offTmp / 4];
+         LocalTensor<float> xbc = ubBuf_.Get<float>()[offXbc / 4];
+         LocalTensor<bfloat16_t> outB = ubBuf_.Get<bfloat16_t>()[offOut / 2];
+         LocalTensor<float> xT = ubBuf_.Get<float>()[offXT / 4];
+@@ -557,14 +555,17 @@
+                 PipeBarrier<PIPE_V>();
+                 panelEnd += PanelLen(ci * CK, kTotal);
+             }
+-            for (int32_t kk = 0; kk < CK; ++kk) {
+-                // Each repeat reads eight consecutive scalars and writes eight blocks.
+-                Brcb(xbc, xT[kk * rpad], static_cast<uint8_t>(rpad / 8), bp);
+-                PipeBarrier<PIPE_V>();
+-                Mul(tmp, wf[kk * CGB], xbc, static_cast<uint64_t>(64), static_cast<uint8_t>(rpad), mp);
+-                PipeBarrier<PIPE_V>();
+-                Add(pan, pan, tmp, static_cast<uint64_t>(64), static_cast<uint8_t>(rpad), ap);
++            // Eight consecutive K rows share one broadcast. At most 64 repeats.
++            for (int32_t kk = 0; kk < CK; kk += 8) {
++                Brcb(xbc, xT[kk * rpad], static_cast<uint8_t>(rpad), bp);
+                 PipeBarrier<PIPE_V>();
++                // BF16 products fit in fp32 for the specified range. Preserve K order.
++                #pragma unroll
++                for (int32_t j = 0; j < 8; ++j) {
++                    MulAddDst(pan, wf[(kk + j) * CGB], xbc[j * rpad * 8],
++                              static_cast<uint64_t>(64), static_cast<uint8_t>(rpad), mp);
++                    PipeBarrier<PIPE_V>();
++                }
+             }
+         }
+         // the "buffer consumed" flags of the last two chunks are not consumed inside the loop

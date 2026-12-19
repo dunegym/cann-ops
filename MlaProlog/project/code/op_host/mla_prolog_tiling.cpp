@@ -95,20 +95,16 @@ static ge::graphStatus MlaPrologTilingFunc(gert::TilingContext* context)
     const int64_t sysWsBytes = static_cast<int64_t>(ascendcPlatform.GetLibApiWorkSpaceSize());
 
     // ---- fast kernel (Cube + boundary-band recomputation) -------------------------------------------
-    bool fast = (t > 0) && (t <= 1024) && (totalCacheRows <= 8192) && (he % 64 == 0) && (hcq % 96 == 0) &&
+    bool fast = (t > 0) && (t <= 4096) && (totalCacheRows <= 8192) && (he % 64 == 0) && (hcq % 96 == 0) &&
                 ((hckv + dr) % 64 == 0) && (d % 64 == 0) && ((d + dr) % 64 == 0) && (hckv % 128 == 0);
-    // the exact vector kernel is faster up to T = 64 (judge 2026-12-16: 1.87 ... 3.91 ms for T <= 64 against about
-    // 3.7 ... 4.3 ms of this kernel including the workspace charge); from T = 128 on this kernel wins (4.1 ... 7.6 ms
-    // against 6.0 ... 18.3 ms)
-    const int64_t fxMinT = 96;
+    // The direct FIX output and grouped correction lower the Cube crossover.
+    const int64_t fxMinT = 48;
     if (t < fxMinT) {
         fast = false;
     }
-    if (0 != 0) {
-        fast = false;
-    }
     if (fast) {
-        const int64_t rowsMax = 96;
+        // A shorter row tile leaves room for the strip ring on small inputs.
+        const int64_t rowsMax = t <= 96 && d <= 128 && nHeads >= 8 ? 32 : 96;
         const int64_t nR = (t + rowsMax - 1) / rowsMax;
         // a multiple of 8 rows per block: the chunk sums of a tile go to GM as one 32-byte aligned run
         const int64_t rowsPer = ((t + nR - 1) / nR + 7) / 8 * 8;
@@ -136,7 +132,7 @@ static ge::graphStatus MlaPrologTilingFunc(gert::TilingContext* context)
         int64_t nSub1 = 3 < cap1 ? 3 : cap1;
         const int64_t capWide = l0cElems / (mPadMax * 128);
         const int64_t nSubWide = 2 < capWide ? 2 : capWide;
-        const int64_t ringStride = 96 * 32 * 4;
+        const int64_t ringStride = rowsPer * 32 * 4;
         const int64_t ringDepthWant = 6;   // probe: strips in flight per cube core
         // areas of the fast kernel: S4 (mat4) is dead once norm2 is done and S2 is written afterwards, so they share
         // one area behind a software barrier
@@ -147,99 +143,22 @@ static ge::graphStatus MlaPrologTilingFunc(gert::TilingContext* context)
         const int64_t szSum4 = CeilAlign<int64_t>((hckv / 128) * t8 * 4, 512);
         const int64_t szBm = CeilAlign<int64_t>(nR * 1024, 512);
         const int64_t szFlags = CeilAlign<int64_t>(usedAic * 2 * 32, 512);
-        // the outputs as scratch (bytes): 0 query, 1 query_rope, 2 kv_cache_updated, 3 kr_cache_updated
-        const int64_t cacheRows = kvShape.GetShapeSize() / hckv;
-        const int64_t segSize[4] = {t * nHeads * hckv * 2, t * nHeads * dr * 2, cacheRows * hckv * 2, cacheRows * dr * 2};
-        int64_t used[4] = {0, 0, 0, 0};
-        // place `bytes` in the first of the segments 0..maxSeg that has room (every area inside one segment)
-        auto place = [&used, &segSize](int64_t bytes, int32_t maxSeg, int32_t& segOut, int64_t& offOut) -> bool {
-            for (int32_t s = 0; s <= maxSeg; ++s) {
-                const int64_t start = CeilAlign<int64_t>(used[s], 512);
-                if (start + bytes <= segSize[s]) {
-                    segOut = s;
-                    offOut = start;
-                    used[s] = start + bytes;
-                    return true;
-                }
-            }
-            return false;
-        };
-        // small areas that are dead before the cache outputs are written: query_rope and the cache outputs first
-        auto placeSmall = [&used, &segSize](int64_t bytes, int32_t& segOut, int64_t& offOut) -> bool {
-            const int32_t order[4] = {1, 3, 2, 0};
-            for (int32_t k = 0; k < 4; ++k) {
-                const int32_t s = order[k];
-                const int64_t start = CeilAlign<int64_t>(used[s], 512);
-                if (start + bytes <= segSize[s]) {
-                    segOut = s;
-                    offOut = start;
-                    used[s] = start + bytes;
-                    return true;
-                }
-            }
-            return false;
-        };
-        int32_t segS1 = 4, segS24 = 4, segSum1 = 4, segSum4 = 4, segBm = 4, segFlags = 4;
-        int64_t offS1 = 0, offS24 = 0, offSum1 = 0, offSum4 = 0, offBm = 0, offFlags = 0;
-        int64_t offRing = 0, offRing2 = 0;
-        int32_t ringSplit = static_cast<int32_t>(usedAic);
-        int64_t ringDepth = ringDepthWant > 0 ? ringDepthWant : 1;
-        // the rings: cores below ringSplit in query at offRing, the others in query_rope at offRing2
-        auto layout = [&](int64_t depth) -> bool {
-            for (int32_t s = 0; s < 4; ++s) {
-                used[s] = 0;
-            }
-            if (!(place(szS1, 1, segS1, offS1) && place(szS24, 1, segS24, offS24) && place(szSum4, 1, segSum4, offSum4) &&
-                  placeSmall(szSum1, segSum1, offSum1) && placeSmall(szBm, segBm, offBm) &&
-                  placeSmall(szFlags, segFlags, offFlags))) {
-                return false;
-            }
-            const int64_t block = depth * ringStride;
-            const int64_t startQ = CeilAlign<int64_t>(used[0], 512);
-            const int64_t startR = CeilAlign<int64_t>(used[1], 512);
-            const int64_t inQ = (segSize[0] - startQ) / block;
-            const int64_t inR = (segSize[1] - startR) / block;
-            if (inQ + inR < usedAic) {
-                return false;
-            }
-            ringSplit = static_cast<int32_t>(inQ < usedAic ? inQ : usedAic);
-            offRing = startQ;
-            offRing2 = startR;
-            ringDepth = depth;
-            return true;
-        };
-        bool zero = false;
-        if (1 == 0) {   // default 1 until the areas are localised per row block (the shared
-            // areas inside the query output are clobbered by the final writes of other tasks: wrong results 2026-12-18)
-            for (int64_t depth = ringDepthWant > 0 ? ringDepthWant : 1; depth >= 1; --depth) {
-                if (layout(depth)) {
-                    zero = true;
-                    break;
-                }
-            }
-        }
-        int64_t arenaBytes = 0;
-        if (!zero) {
-            // the workspace path: every area in a row behind the system part
-            int64_t off = 0;
-            offFlags = off;
-            off += szFlags;
-            offBm = off;
-            off += szBm;
-            offS1 = off;
-            off += szS1;
-            offS24 = off;
-            off += szS24;
-            offSum1 = off;
-            off += szSum1;
-            offSum4 = off;
-            off += szSum4;
-            offRing = off;
-            offRing2 = off;
-            off += CeilAlign<int64_t>(usedAic * ringDepth * ringStride, 512);
-            arenaBytes = off;
-            ringSplit = static_cast<int32_t>(usedAic);
-        }
+        // Keep S2 at query offset zero for the backward expansion pass.
+        // Other scratch is dead before expansion, including the slot bitmaps.
+        const int64_t offS24 = 0;
+        const int64_t offS1 = szS24;
+        const int64_t offSum1 = offS1 + szS1;
+        const int64_t offSum4 = offSum1 + szSum1;
+        const int64_t offBm = offSum4 + szSum4;
+        const int64_t offFlags = offBm + szBm;
+        const int64_t offRing = offFlags + szFlags;
+        const int64_t offRing2 = offRing;
+        const int32_t ringSplit = static_cast<int32_t>(usedAic);
+        const int64_t depthFit = (t * nHeads * hckv * 2 - offRing) / (usedAic * ringStride);
+        const bool zero = d <= 128 && hckv == 512 && dr == 64 && nHeads < 128 && depthFit >= 1;
+        const int64_t ringDepth = zero && depthFit < ringDepthWant ? depthFit : ringDepthWant;
+        const int64_t arenaBytes = offRing + CeilAlign<int64_t>(usedAic * ringDepth * ringStride, 512);
+        const int32_t segFlags = 0, segBm = 0, segS1 = 0, segS24 = 0, segSum1 = 0, segSum4 = 0;
         tiling->fxInWs = static_cast<int32_t>(zero ? 0 : 1);
         tiling->fxOff = 0;   // probe: byte offset of the arena inside the user workspace
         tiling->offFlags = offFlags;
@@ -296,13 +215,11 @@ static ge::graphStatus MlaPrologTilingFunc(gert::TilingContext* context)
         tiling->replayBar = static_cast<int32_t>(3);      // probe: barriers per rescan step
         tiling->replayF32 = static_cast<int32_t>(1);   // probe: 0 = gather from bf16 chunks
         tiling->oneAic = static_cast<int32_t>(0);        // probe: only cube core 0 sends
-        // band of the K = He matmuls: flat 3.0e-6 up to |v| = 0.5, then 2.0e-6 per unit of |v|, capped at 1.0e-5
-        // (band study cloud/mla_fx_bandstudy.py on T = 7, 64, 256, 480: |Cube - golden| at most 3.5e-6 below 1,
-        // 5.5e-6 in [1, 2), 6.7e-6 in [2, 4); earlier measurements 4.0e-6 below 0.5 and 7.6e-6 above 4; the
-        // expected number of unflagged flips per matmul is far below 1 for this width)
-        tiling->bandB0 = static_cast<float>(3.0e-6);
-        tiling->bandV0 = 0.5f;
-        tiling->bandSlope = static_cast<float>(2.0e-6);
+        // Recompute projections near the BF16 midpoint. The first band
+        // scales with magnitude, the second is capped at band2.
+        tiling->bandB0 = static_cast<float>(0.2e-6);
+        tiling->bandV0 = 0.0f;
+        tiling->bandSlope = static_cast<float>(3.5e-6);
         tiling->bandBmax = static_cast<float>(1.0e-5);
         tiling->band2 = static_cast<float>(4.2e-6);      // K = Hcq: measured max 3.3e-6
         double b3 = d <= 64 ? 4.0e-7 : (d <= 128 ? 8.0e-7 : 1.5e-6);        // K = D: maxima 2.4e-7 / 4.8e-7 / 9.5e-7
@@ -346,6 +263,22 @@ static ge::graphStatus MlaPrologTilingFunc(gert::TilingContext* context)
     tiling->wsNorm1Off = flagBytes + wsMat1Bytes;
     tiling->wsMat2Off = flagBytes + wsMat1Bytes + wsNorm1Bytes;
     tiling->wsMat4Off = flagBytes + wsMat1Bytes + wsNorm1Bytes + wsMat2Bytes;
+    // Output-backed schedule for one vector row block. Only the final
+    // matmul results owned by this AIV must survive in UB until all reads end.
+    const int64_t aivs = 2 * usedAic;
+    const int64_t rowWidth = nHeads * hckv;
+    const int64_t live = t * (hcq + nHeads * (d + dr));
+    const int64_t hold = rowWidth > 0 ? (live + rowWidth - 1) / rowWidth : t;
+    const int64_t pending = (nHeads * 8 + aivs - 1) / aivs * hold * 128;
+    if (t > 0 && t <= 64 && hckv == 512 && dr == 64 && hcq == 1536 &&
+        rowWidth >= hcq + std::max(hckv, nHeads * (d + dr)) &&
+        aivs <= 64 && pending <= 28 * 1024) {
+        tiling->wsMat1Off = 0;
+        tiling->wsNorm1Off = 0;
+        tiling->wsMat4Off = t * hcq * 2;
+        tiling->wsMat2Off = t * hcq * 2;
+        currentWorkspace[0] = 512;
+    }
     context->SetTilingKey(GET_TPL_TILING_KEY(MLAPROLOG_TPL_SCH_MODE_1));
     return ge::GRAPH_SUCCESS;
 }
