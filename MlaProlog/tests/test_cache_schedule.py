@@ -10,6 +10,23 @@ def blocks(t, limit=96):
 
 
 class CacheSchedule(unittest.TestCase):
+    def test_cube_front_rings(self):
+        for t in range(8, 65, 8):
+            for heads in (1, 2, 4):
+                stride = t * 16 * 4
+                self.assertLessEqual(16 * heads * stride, t * heads * 512 * 2)
+                self.assertLessEqual(heads * stride, t * heads * 64 * 2)
+                owners = []
+                for core in range(17):
+                    tiles = range(2 * core, min(2 * core + 2, 33))
+                    for i, group in enumerate(tiles):
+                        self.assertEqual(2 * core + i, group)
+                        owners.append(group)
+                    strips = len(tiles) * 4
+                    self.assertEqual(len(range(heads, strips)), max(0, strips - heads))
+                self.assertEqual(owners, list(range(33)))
+                self.assertLessEqual(146 * 1024 + t * 128, 162 * 1024)
+
     def test_local_s2_rows(self):
         for cores in (24, 32, 40, 48, 64):
             for heads in (1, 2):

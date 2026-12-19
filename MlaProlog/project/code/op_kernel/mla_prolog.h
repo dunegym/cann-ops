@@ -234,14 +234,19 @@ public:
         wsMat2Gm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(userWs + tiling->wsMat2Off));
         wsMat4Gm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(userWs + tiling->wsMat4Off));
 
-        pipe_.InitBuffer(ubBuf_, UB_BYTES);
-        InitRopeGatherIdx();
+        if (!tiling->cubeFront) {
+            pipe_.InitBuffer(ubBuf_, UB_BYTES);
+            InitRopeGatherIdx();
+        }
     }
 
     __aicore__ inline void Process()
     {
         if ASCEND_IS_AIC {           // the kernel is launched like a cube kernel, but the AI cores have no work
             return;
+        }
+        if (cubeFront_) {
+            InitRopeGatherIdx();
         }
         CopyCache();
         if (narrow_) {
@@ -390,7 +395,9 @@ private:
     {
         defer_ = true;
         hold_ = static_cast<int32_t>(t_);
-        StageMatmul1And4();
+        if (!cubeFront_) {
+            StageMatmul1And4();
+        }
         // Each AIV publishes its own UB slice. Cross-core reads begin only
         // after the barrier following the first Query store.
         PipeBarrier<PIPE_ALL>();
@@ -1153,8 +1160,11 @@ private:
     bool localS2_ = false;
     bool defer_ = false;
     int32_t pending_ = 0;
+protected:
+    bool cubeFront_ = false;
     TPipe pipe_;
     TBuf<TPosition::VECCALC> ubBuf_;
+private:
 
     GlobalTensor<bfloat16_t> tokenXGm_, wDqGm_, wUqQrGm_, wUkGm_, wDkvKrGm_;
     GlobalTensor<bfloat16_t> gammaCqGm_, gammaCkvGm_, ropeSinGm_, ropeCosGm_;
@@ -1367,7 +1377,7 @@ __aicore__ inline int32_t PanelLen(int32_t k, int32_t kTotal)
 using NsMlaProlog::DivExact;
 using NsMlaProlog::SqrtExact;
 
-class MlaPrologFx {
+class MlaPrologFx : private NsMlaProlog::MlaPrologKernel {
 public:
     __aicore__ inline MlaPrologFx() {}
 
@@ -1379,6 +1389,15 @@ public:
         GM_ADDR kv_cache_updated, GM_ADDR kr_cache_updated,
         GM_ADDR workspace, const MlaPrologTilingData* tiling)
     {
+        cubeFront_ = tiling->cubeFront != 0;
+        if ASCEND_IS_AIV {
+            if (cubeFront_) {
+                NsMlaProlog::MlaPrologKernel::Init(token_x, weight_dq, weight_uq_qr, weight_uk,
+                    weight_dkv_kr, rmsnorm_gamma_cq, rmsnorm_gamma_ckv, rope_sin, rope_cos,
+                    kv_cache, kr_cache, cache_index, query, query_rope, kv_cache_updated, kr_cache_updated,
+                    workspace, tiling);
+            }
+        }
         t_ = tiling->t;
         t8_ = (t_ + 7) & ~static_cast<int64_t>(7);
         he_ = tiling->he;
@@ -1526,7 +1545,7 @@ public:
             if (aivStub_) {
                 return;
             }
-            pipe_.InitBuffer(ubBuf_, UB_BYTES);
+            pipe_.InitBuffer(ubBuf_, cubeFront_ ? NsMlaProlog::UB_BYTES : UB_BYTES);
             InitTables();
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
             ++pendVm_[0];
@@ -1545,7 +1564,9 @@ public:
             freeId_ = 4;
         }
         countOnly_ = true;
-        if (!noWalk_) {
+        if (cubeFront_) {
+            stripCount_ = (core_ == 16 ? 1 : 2) * (64 / strip1_);
+        } else if (!noWalk_) {
             StageMat1Aic();
             StageMat4Aic();
             StageMat23Aic();
@@ -1571,6 +1592,32 @@ public:
 
     __aicore__ inline void Process()
     {
+        if (cubeFront_) {
+            // Pair consecutive output groups on the two sub-blocks. Each
+            // consumes its own tile and releases the other sub-block's strips.
+            for (int32_t g = core_ * 2; g < core_ * 2 + 2 && g < 33; ++g) {
+                const int32_t col = (g < 24 ? g : g - 24) * 64;
+                if ASCEND_IS_AIC {
+                    if (g % 2 != 0) continue;
+                    const int32_t width = g == 32 ? 64 : 128;
+                    if (g < 24) {
+                        CubeTile(tokenXGm_, 0, he_, wDqGm_, col, hcq_, t_, width, he_, strip1_);
+                    } else {
+                        CubeTile(tokenXGm_, 0, he_, wDkvKrGm_, col, hckv_ + dr_, t_, width, he_, strip1_);
+                    }
+                }
+                if ASCEND_IS_AIV {
+                    ConsumeTile(g < 24 ? 1 : 4, 0, t_, 64, strip1_, col, 0);
+                }
+            }
+            if ASCEND_IS_AIV {
+                DrainEvents();
+                SyncVectors();
+                NsMlaProlog::MlaPrologKernel::Process();
+            }
+            PipeBarrier<PIPE_ALL>();
+            return;
+        }
         if ASCEND_IS_AIC {
             ProcessAic();
         }
@@ -2426,7 +2473,7 @@ private:
         pb.srcStride = static_cast<uint16_t>((ldb - w) * 2 / 32);
         pb.dstStride = 0;
 
-        int32_t panelEnd = PanelLen(0, kTotal);
+        int32_t panelEnd = NsMlaPrologFx::PanelLen(0, kTotal);
         --pendVm_[0];
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
         DataCopy(aBf0, aGm[aBase], pa);
@@ -2451,7 +2498,7 @@ private:
                 for (int32_t kk = 0; kk < kCur; ++kk) {          // a panel ends inside the chunk
                     if (k0 + kk == panelEnd) {
                         ReplayFold<G>();
-                        panelEnd = k0 + kk + PanelLen(k0 + kk, kTotal);
+                        panelEnd = k0 + kk + NsMlaPrologFx::PanelLen(k0 + kk, kTotal);
                     }
                     ReplayStep<G, RB>(aBf, bBf, kk, w);
                 }
@@ -2461,7 +2508,7 @@ private:
                 }
                 if (k0 + kCur == panelEnd && k0 + kCur < kTotal) {   // the panel ends with the chunk
                     ReplayFold<G>();
-                    panelEnd = k0 + kCur + PanelLen(k0 + kCur, kTotal);
+                    panelEnd = k0 + kCur + NsMlaPrologFx::PanelLen(k0 + kCur, kTotal);
                 }
             }
             SetFlag<HardEvent::V_MTE2>(static_cast<event_t>(EVENT_ID0 + buf));
@@ -2532,7 +2579,7 @@ private:
         pb.srcStride = static_cast<uint16_t>((ldb - w) * 2 / 32);
         pb.dstStride = 0;
 
-        int32_t panelEnd = PanelLen(0, kTotal);
+        int32_t panelEnd = NsMlaPrologFx::PanelLen(0, kTotal);
         --pendVm_[0];                           // the strip's "vector pipe is done" flag (or the one raised at Init)
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
         DataCopy(ab, aGm[aBase], pa);
@@ -2568,7 +2615,7 @@ private:
                 }
                 if (k0 + kCur == panelEnd && k0 + kCur < kTotal) {   // the panel ends with the chunk
                     ReplayFold<G>();
-                    panelEnd = k0 + kCur + PanelLen(k0 + kCur, kTotal);
+                    panelEnd = k0 + kCur + NsMlaPrologFx::PanelLen(k0 + kCur, kTotal);
                 }
             }
         }
@@ -2840,6 +2887,13 @@ private:
         }
         if (laneN_ > 0) {
             Rescan(kind, row0, mCur, w, colBase, head, img16);
+        }
+        if (cubeFront_) {
+            // The last consumer on this AIV can reuse the replay scratch.
+            PipeBarrier<PIPE_ALL>();
+            Or(Ub()[146 * 1024].ReinterpretCast<uint16_t>(), img16, img16, mCur * 64);
+            PipeBarrier<PIPE_ALL>();
+            return;
         }
         // the chunk sums of a tile that is a whole RmsNorm chunk
         if ((kind == 1 && w == 96) || (kind == 4 && w == 128)) {
@@ -3837,7 +3891,6 @@ private:
         PipeBarrier<PIPE_ALL>();
     }
 
-    TPipe pipe_;
     TQue<TPosition::A1, 1> qHead_;
     LocalTensor<bfloat16_t> cachedHead_;
     TQue<TPosition::A1, 2> qA1_;
@@ -3845,7 +3898,6 @@ private:
     TQue<TPosition::A2, 2> qA2_;
     TQue<TPosition::B2, CO_SLOTS> qB2_;
     TQue<TPosition::CO1, 2> qCO1_;                 // L0C, ping-pong over the tiles
-    TBuf<TPosition::VECCALC> ubBuf_;
 
     GlobalTensor<bfloat16_t> tokenXGm_, wDqGm_, wUqQrGm_, wUkGm_, wDkvKrGm_;
     GlobalTensor<bfloat16_t> gammaCqGm_, gammaCkvGm_, ropeSinGm_, ropeCosGm_;

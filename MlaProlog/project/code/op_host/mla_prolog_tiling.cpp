@@ -308,6 +308,26 @@ static ge::graphStatus MlaPrologTilingFunc(gert::TilingContext* context)
         tiling->wsMat4Off = 0;
         tiling->wsMat2Off = 0;
         currentWorkspace[0] = (t < fxMinT && nHeads == 1 && d <= 128) ? 512 : 768 * 1024;
+        if (usedAic >= 17 && he == 7168 && (t % 8) == 0) {
+            // Each AIV owns one 64-column tile. Sixteen strip rings use
+            // Query and the seventeenth uses the start of Query RoPE.
+            tiling->cubeFront = 1;
+            tiling->usedAic = 17;
+            tiling->usedAiv = 34;
+            context->SetBlockDim(17);
+            tiling->fxInWs = 0;
+            tiling->sysWsBytes = 0;
+            tiling->ringSplit = 16;
+            tiling->ringDepth = static_cast<int32_t>(nHeads);
+            tiling->ringStride = t * 16 * 4;
+            tiling->sigMode = 7;
+            tiling->strip1 = 16;
+            tiling->bandB0 = 0.2e-6f;
+            tiling->bandV0 = 0.0f;
+            tiling->bandSlope = 3.5e-6f;
+            context->SetTilingKey(GET_TPL_TILING_KEY(MLAPROLOG_TPL_SCH_MODE_0));
+            return ge::GRAPH_SUCCESS;
+        }
     }
     context->SetTilingKey(GET_TPL_TILING_KEY(MLAPROLOG_TPL_SCH_MODE_1));
     return ge::GRAPH_SUCCESS;

@@ -28,6 +28,7 @@ struct MlaPrologTilingData {
     int64_t wsMat2Off = 0;       // byte offset in userWorkspace
     int64_t wsMat4Off = 0;       // byte offset in userWorkspace
     // ---- fast kernel (Cube + boundary-band recomputation) ----
+    int32_t cubeFront = 0;       // Cube S1/S4 with a narrow vector continuation
     int32_t fxInWs = 1;          // 1: the arena is the user workspace behind the system part; 0: it starts at the query output
     int64_t fxOff = 0;           // byte offset of the arena from that base
     int64_t offFlags = 0;        // byte offsets inside the arena
