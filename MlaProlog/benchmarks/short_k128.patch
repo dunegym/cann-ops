@@ -1,0 +1,74 @@
+diff --git a/project/code/op_kernel/mla_prolog.h b/project/code/op_kernel/mla_prolog.h
+index 65d9f61..8eb910c 100644
+--- a/project/code/op_kernel/mla_prolog.h
++++ b/project/code/op_kernel/mla_prolog.h
+@@ -760,7 +760,7 @@ private:
+             ProjectPanels(bGm, bCol0, ldb, rows, cGm, cRow0 * ldc + cCol0, ldc);
+             return;
+         }
+-        const int32_t depth = ChunkDepth(rows);
++        const int32_t depth = rows <= 8 && lda == 7168 ? 128 : ChunkDepth(rows);
+         // Brcb needs eight-row alignment. Accumulate only live rows.
+         const int32_t rpad = (rows + 7) & ~7;
+         const int32_t accElems = rpad * CGB;
+@@ -776,9 +776,10 @@ private:
+         const int32_t offOut = offXbc + (strided ? depth * rows : 8 * rpad) * 8 * 4;
+         const int32_t offWb = offOut + accElems * 2;
+         const int32_t offWf = offWb + 2 * depth * CGB * 2;
+-        const int32_t offXb = offWf + 2 * depth * CGB * 4;
++        const int32_t slots = depth == 128 ? 1 : 2;
++        const int32_t offXb = offWf + slots * depth * CGB * 4;
+         const int32_t offXf = offXb + 2 * rpad * depth * 2;
+-        const int32_t offXT = offXf + 2 * rpad * depth * 4;
++        const int32_t offXT = offXf + slots * rpad * depth * 4;
+         const int32_t offPan = OFF_CACHE_IDX;   // cache_index buffer: not in use during the matmul stages
+
+         LocalTensor<float> acc = ubBuf_.Get<float>()[offAcc / 4];
+@@ -790,11 +791,11 @@ private:
+         LocalTensor<bfloat16_t> wb0 = ubBuf_.Get<bfloat16_t>()[offWb / 2];
+         LocalTensor<bfloat16_t> wb1 = wb0[depth * CGB];
+         LocalTensor<float> wf0 = ubBuf_.Get<float>()[offWf / 4];
+-        LocalTensor<float> wf1 = wf0[depth * CGB];
++        LocalTensor<float> wf1 = wf0[(slots - 1) * depth * CGB];
+         LocalTensor<bfloat16_t> xb0 = ubBuf_.Get<bfloat16_t>()[offXb / 2];
+         LocalTensor<bfloat16_t> xb1 = xb0[rpad * depth];
+         LocalTensor<float> xf0 = ubBuf_.Get<float>()[offXf / 4];
+-        LocalTensor<float> xf1 = xf0[rpad * depth];
++        LocalTensor<float> xf1 = xf0[(slots - 1) * rpad * depth];
+
+         BinaryRepeatParams mp;                  // repeat r = row r; src1: every block reads broadcast block r
+         mp.dstBlkStride = 1;
+@@ -953,7 +954,7 @@ private:
+         const LocalTensor<bfloat16_t>& xb0, const LocalTensor<bfloat16_t>& xb1,
+         const LocalTensor<bfloat16_t>& wb0, const LocalTensor<bfloat16_t>& wb1)
+     {
+-        const int32_t depth = ChunkDepth(rows);
++        const int32_t depth = rows <= 8 && lda == 7168 ? 128 : ChunkDepth(rows);
+         const int32_t cur = ci & 1;
+         const int64_t kc = static_cast<int64_t>(ci) * depth;
+         DataCopyParams xp;
+diff --git a/tests/test_cache_schedule.py b/tests/test_cache_schedule.py
+index be66d18..315eb83 100644
+--- a/tests/test_cache_schedule.py
++++ b/tests/test_cache_schedule.py
+@@ -10,6 +10,20 @@ def blocks(t, limit=96):
+
+
+ class CacheSchedule(unittest.TestCase):
++    def test_short_projection_dma(self):
++        for rows in range(1, 9):
++            depth = 128
++            pad = 8
++            # Accumulator, expanded X, BF16 result, two BF16 DMA slots
++            # per input and a single converted FP32 tile per input.
++            end = pad * 64 * 6 + depth * rows * 32 + depth * (64 + pad) * 8
++            self.assertLessEqual(end, 112 * 1024)
++            self.assertLessEqual(128 * 1024 + pad * 64 * 4, 146 * 1024)
++            self.assertEqual(1024 % depth, 0)
++            self.assertEqual(7168 // depth, 56)
++            for part in range(7):
++                self.assertEqual((part * 1024 // depth) % 2, 0)
++
+     def test_cube_front_rings(self):
+         for t in range(8, 65, 8):
+             for heads in (1, 2, 4):
