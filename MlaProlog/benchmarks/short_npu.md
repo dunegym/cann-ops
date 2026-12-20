@@ -44,3 +44,14 @@ cd MlaProlog
 (cd project/code && bash build.sh -j2)
 python3 benchmarks/short_npu.py --rows 4 5 6 7 8 9
 ```
+
+## 多头与长序列
+
+`--cases` 按 `samples/reference.py` 中前十个公开形状的编号运行，参数依次为 T、头数、缓存块大小、缓存块数和 D。输入沿用样例随机构造方式，不能据此推断线上隐藏数据或分数。与 `--rows` 互斥。
+
+```bash
+# 从 MlaProlog 目录运行，构建方法同上
+python3 benchmarks/short_npu.py --cases 1 2 3 4 5 6 7 8 9 10
+```
+
+前四组覆盖短序列向量路径，5、6 组覆盖混合首投影，7 至 10 组覆盖常规 Cube 路径。具体分流受芯片核数和 Host 调度条件影响。每组单独启动进程，输出形状参数、计时分位数、参考校验和结果文件哈希。

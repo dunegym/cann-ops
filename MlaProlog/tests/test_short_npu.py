@@ -30,3 +30,27 @@ class ShortFixture(unittest.TestCase):
         for rows in (0, 17):
             with self.assertRaises(ValueError):
                 bench.example(bench.CODE, rows)
+
+    def test_reference_shapes(self):
+        import ast
+        import re
+        from math import prod
+
+        ref = (bench.CODE / "samples/reference.py").read_text()
+        cases = next(node for node in ast.walk(ast.parse(ref))
+                     if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+                     and node.targets[0].id == "cases")
+        self.assertEqual(bench.CASES, tuple(row[:5] for row in ast.literal_eval(cases.value)[:10]))
+        for shape in bench.CASES:
+            with self.subTest(shape=shape):
+                cpp, sample = bench.example(bench.CODE, *shape)
+                compile(sample, "case.py", "exec")
+                tensors = re.findall(r"\{([\d, ]+)\}, ACL_(BF16|INT64), (\d+),", cpp)
+                self.assertEqual(len(tensors), 16)
+                for dimensions, dtype, size in tensors:
+                    dims = [int(n) for n in dimensions.split(",")]
+                    self.assertEqual(int(size), prod(dims) * (2 if dtype == "BF16" else 8))
+                t, h, block, blocks, dim = shape
+                for dims in ([1536, h * (dim + 64)], [h, dim, 512],
+                             [t, h, 512], [t, h, 64], [blocks, block, 1, 512]):
+                    self.assertIn(str(dims), sample)

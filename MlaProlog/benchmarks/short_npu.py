@@ -1,7 +1,8 @@
-"""Time short MlaProlog calls on Ascend using the supplied example and golden."""
+"""Time MlaProlog calls on Ascend using the supplied example and golden."""
 
 import argparse
 import hashlib
+from math import prod
 import os
 from pathlib import Path
 import re
@@ -13,25 +14,54 @@ import tempfile
 CODE = Path(__file__).resolve().parents[1] / "project/code"
 
 
-def example(code, rows):
-    """Adapt only T-dependent tensors in the supplied seven-token example."""
-    if not 1 <= rows <= 16:
-        raise ValueError("the sample cache holds 16 tokens")
+# T, N, block size, block count, D from samples/reference.py.
+CASES = (
+    (7, 1, 16, 1, 64), (7, 1, 16, 1, 128), (8, 1, 16, 1, 256),
+    (16, 2, 32, 1, 64), (48, 2, 16, 3, 128), (64, 4, 64, 1, 256),
+    (128, 8, 128, 1, 64), (192, 8, 64, 3, 128), (256, 16, 128, 2, 256),
+    (480, 16, 96, 5, 64),
+)
+
+
+def example(code, rows, heads=1, block=16, blocks=1, dim=64):
+    """Use one shape table for the ACL tensors and NumPy fixtures."""
+    capacity = block * blocks
+    if not 1 <= rows <= capacity:
+        raise ValueError("token count exceeds the sample cache")
     cpp = (code / "examples/test_aclnn_mla_prolog.cpp").read_text()
     sample = (code / "samples/sample.py").read_text()
+    inputs = [[rows, 7168], [7168, 1536], [1536, heads * (dim + 64)],
+              [heads, dim, 512], [7168, 576], [1536], [512], [rows, 64],
+              [rows, 64], [blocks, block, 1, 512], [blocks, block, 1, 64], [rows]]
+    outputs = [[rows, heads, 512], [rows, heads, 64], inputs[9], inputs[10]]
 
     def adapt(match):
-        size = int(match[3])
-        if size % 7:
-            raise ValueError("unexpected tensor size")
-        return f"{match[1]}{rows}{match[2]}{size // 7 * rows},"
+        shape = (inputs if match[2] == "input" else outputs)[int(match[3])]
+        size = prod(shape) * (8 if match[4] == "ACL_INT64" else 2)
+        return f"{match[1]}{{{str(shape)[1:-1]}}}, {match[4]}, {size},"
 
-    cpp, count = re.subn(r"(Tensor \w+\(\{)7(?![0-9])(.*?\}, ACL_\w+, )(\d+),", adapt, cpp)
-    sample, shapes = re.subn(r"\[\s*7(?=,|\])", f"[{rows}", sample)
-    if (count, shapes) != (6, 6):
-        raise ValueError("unexpected sample tensor layout")
-    sample = sample.replace("7168, 0.001", f"{1024 * rows}, 0.001")
-    sample = sample.replace("896, 0.001", f"{128 * rows}, 0.001")
+    cpp, count = re.subn(
+        r"(Tensor (input|output)_(\d+)_0\(\s*)\{[^}]+\},\s*(ACL_BF16|ACL_INT64),\s*\d+,",
+        adapt, cpp)
+    if count != len(inputs) + len(outputs):
+        raise ValueError("unexpected ACL tensor layout")
+    for i, shape in enumerate(inputs):
+        sample, count = re.subn(rf"(    x{i} = rng\.[^\n]*?)\[[\d, ]+\]",
+                                lambda m: m[1] + str(shape), sample)
+        if count != 1:
+            raise ValueError(f"unexpected sample input {i}")
+    # Preserve the original seven-token RNG range for comparable hashes.
+    sample = sample.replace("rng.integers(0, 15,", f"rng.integers(0, {capacity - 1},")
+    out_shapes = iter(outputs)
+
+    def metadata(match):
+        shape = next(out_shapes)
+        return f"{match[1]}{shape}, np.dtype(bfloat16), {2 * prod(shape)},"
+
+    sample, count = re.subn(r"(\('.*?\.bin', )\[[\d,\s]+\], np.dtype\(bfloat16\), \d+,",
+                            metadata, sample)
+    if count != len(outputs):
+        raise ValueError("unexpected sample output layout")
 
     # Recreate the executor on every call. Keep allocation and verification
     # outside the measured interval and reuse only the stream and events.
@@ -66,8 +96,8 @@ def example(code, rows):
     return timed, sample
 
 
-def run(code, rows):
-    cpp, sample = example(code, rows)
+def run(code, *shape):
+    cpp, sample = example(code, *shape)
     cann = Path(os.environ["ASCEND_HOME_PATH"])
     vendor = code / "build/packages/vendors/mla_prolog_custom"
     lib = vendor / "op_api/lib"
@@ -97,8 +127,12 @@ def run(code, rows):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--code", type=Path, default=CODE)
-    parser.add_argument("--rows", nargs="+", type=int, default=[5, 6, 7, 8])
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--rows", nargs="+", type=int, choices=range(1, 17))
+    group.add_argument("--cases", nargs="+", type=int, choices=range(1, len(CASES) + 1))
     args = parser.parse_args()
-    for t in args.rows:
-        print(f"T={t}", flush=True)
-        run(args.code.resolve(), t)
+    shapes = ([CASES[i - 1] for i in args.cases] if args.cases else
+              [(t, 1, 16, 1, 64) for t in (args.rows or [5, 6, 7, 8])])
+    for shape in shapes:
+        print("T N BS BN D", *shape, flush=True)
+        run(args.code.resolve(), *shape)
