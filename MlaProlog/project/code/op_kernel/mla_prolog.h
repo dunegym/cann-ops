@@ -26,7 +26,12 @@ namespace NsMlaProlog {
 using namespace AscendC;
 
 constexpr int32_t CGB = 64;              // columns per matmul work item
-constexpr int32_t CK = 32;               // k rows per chunk
+// A 64-deep tile fits below the transpose table for at most 32 rows.
+// Both layouts need no more than 2048 transpose offsets.
+__aicore__ inline int32_t ChunkDepth(int32_t rows)
+{
+    return rows <= 32 ? 64 : 32;
+}
 constexpr int32_t UB_BYTES = 176 * 1024;
 constexpr int32_t OFF_FLAGS = 104 * 1024;        // barrier slots of all blocks + the block's own value, see BarrierSw
 constexpr int32_t OFF_TRANS_IDX = 112 * 1024;     // Gather table of the [row][k] -> [k][row] transpose (<= 8 KB)
@@ -61,6 +66,20 @@ __aicore__ inline float DivExact(float value, int32_t n)
 {
     const uint32_t bits = BitsOf(value);
     const int32_t exp = static_cast<int32_t>((bits >> 23) & 0xFF);
+    if (bits == 0) {
+        return 0.0f;
+    }
+    if (n == 512 && exp > 9) {
+        return FloatOf(bits - (9u << 23));
+    }
+    if (n == 1536 && exp > 11) {
+        // Normalize the mantissa before dividing by 3. Remainders 0, 1
+        // round down and 2 rounds up, so an exact halfway case is impossible.
+        const uint32_t m = (bits & 0x7fffffu) | (1u << 23);
+        const uint32_t shift = m >= (3u << 22) ? 1 : 2;
+        const uint32_t rounded = ((m << shift) + 1) / 3;
+        return FloatOf(((exp - 10u - shift) << 23) + rounded);
+    }
     const uint64_t mant = static_cast<uint64_t>((bits & 0x7FFFFF) | (1u << 23));
     const uint64_t q = (mant << 27) / static_cast<uint64_t>(n);     // value / n = q * 2^(exp - 177), q in [2^27, 2^51)
     int32_t top = 51;
@@ -82,46 +101,69 @@ __aicore__ inline float DivExact(float value, int32_t n)
     return FloatOf((static_cast<uint32_t>(e) << 23) | static_cast<uint32_t>(m & 0x7FFFFF));
 }
 
-// fl32(sqrt(value)) of a positive normal float, rounded to nearest even: floor(sqrt(A * 2^38)) by binary search
-// with A * 4^k == value and A < 2^25, which leaves 31 significant bits plus a sticky remainder.
+// Normalize the square root to 24 bits. The exact midpoint squared is
+// r*r + r + 1/4, so an integer remainder > r rounds the root up.
 __aicore__ inline float SqrtExact(float value)
 {
     const uint32_t bits = BitsOf(value);
-    const int32_t exp = static_cast<int32_t>((bits >> 23) & 0xFF);
-    const uint64_t mant = static_cast<uint64_t>((bits & 0x7FFFFF) | (1u << 23));
-    const int32_t e = exp - 150;
-    const int32_t k = e >> 1;                              // floor(e / 2)
-    const uint64_t big = (e & 1) != 0 ? (mant << 1) : mant;
-    const uint64_t num = big << 38;
-    uint64_t lo = 1ull << 30;
-    uint64_t hi = 1ull << 32;
-    while (hi - lo > 1) {
-        const uint64_t mid = (lo + hi) >> 1;
-        if (mid * mid <= num) {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
+    if (bits == 0) {
+        return 0.0f;
     }
-    const uint64_t root = lo;                              // floor(sqrt(A) * 2^19), in [2^30.5, 2^31.5)
-    const bool sticky = root * root < num;
-    int32_t top = 31;
-    while (((root >> top) & 1) == 0) {
-        --top;
+    const int32_t e = static_cast<int32_t>(bits >> 23) - 127;
+    const uint64_t mant = (bits & 0x7fffffu) | (1u << 23);
+    const uint64_t num = mant << (23 + (e & 1));
+    uint64_t root = 1u << 23;
+    #pragma unroll
+    for (int32_t i = 22; i >= 0; --i) {
+        const uint64_t trial = root | (1u << i);
+        root = trial * trial <= num ? trial : root;
     }
-    const int32_t shift = top - 23;                        // 7 or 8
-    uint64_t m = root >> shift;
-    const uint64_t rem = root & ((1ull << shift) - 1);
-    const uint64_t half = 1ull << (shift - 1);
-    if (rem > half || (rem == half && (((m & 1) != 0) || sticky))) {
-        ++m;
-    }
-    int32_t c = top - 19 + k;                              // sqrt(value) = m / 2^23 * 2^c
-    if (m == (1ull << 24)) {
-        m >>= 1;
-        ++c;
-    }
-    return FloatOf((static_cast<uint32_t>(c + 127) << 23) | static_cast<uint32_t>(m & 0x7FFFFF));
+    root += num - root * root > root;
+    return FloatOf((static_cast<uint32_t>((e >> 1) + 126) << 23) + static_cast<uint32_t>(root));
+}
+
+// Both kernels use the same compensated quotient. Issue independent operations
+// together, preserving the order of the four partial products in the residual.
+__aicore__ inline void DivideRms(LocalTensor<float> xF, LocalTensor<float> vecS, LocalTensor<float> vecSplit,
+                                 LocalTensor<float> q0, LocalTensor<float> qHi, LocalTensor<float> qLo,
+                                 LocalTensor<float> dHi, LocalTensor<float> dLo, LocalTensor<float> prod,
+                                 LocalTensor<float> t, LocalTensor<float> u, LocalTensor<float> corr,
+                                 LocalTensor<float> out, int32_t n)
+{
+    Div(q0, xF, vecS, n);
+    Mul(dHi, vecS, vecSplit, n);
+    PipeBarrier<PIPE_V>();
+    Mul(qHi, q0, vecSplit, n);
+    Sub(dLo, dHi, vecS, n);
+    Mul(prod, q0, vecS, n);
+    PipeBarrier<PIPE_V>();
+    Sub(qLo, qHi, q0, n);
+    Sub(dHi, dHi, dLo, n);
+    PipeBarrier<PIPE_V>();
+    Sub(qHi, qHi, qLo, n);
+    Sub(dLo, vecS, dHi, n);
+    PipeBarrier<PIPE_V>();
+    Sub(qLo, q0, qHi, n);
+    Mul(t, qHi, dHi, n);
+    Mul(u, qHi, dLo, n);
+    PipeBarrier<PIPE_V>();
+    Sub(t, t, prod, n);
+    Mul(corr, qLo, dHi, n);
+    Mul(out, qLo, dLo, n);
+    PipeBarrier<PIPE_V>();
+    Add(t, t, u, n);
+    PipeBarrier<PIPE_V>();
+    Add(t, t, corr, n);
+    Sub(u, xF, prod, n);
+    PipeBarrier<PIPE_V>();
+    Add(t, t, out, n);
+    PipeBarrier<PIPE_V>();
+    Sub(u, u, t, n);
+    PipeBarrier<PIPE_V>();
+    Div(corr, u, vecS, n);
+    PipeBarrier<PIPE_V>();
+    Add(out, q0, corr, n);
+    PipeBarrier<PIPE_V>();
 }
 
 class MlaPrologKernel {
@@ -156,8 +198,9 @@ public:
 
         // The workspace starts with the system part that the runtime requires (at least 16 MB, see the tiling); the
         // user part with the barrier slots and the intermediates follows it.
-        GM_ADDR userWs = workspace + tiling->sysWsBytes;
-        flagGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(userWs));
+        reuse_ = tiling->wsMat1Off == 0;
+        GM_ADDR userWs = reuse_ ? query : workspace + tiling->sysWsBytes;
+
 
         tokenXGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(token_x));
         wDqGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(weight_dq));
@@ -173,9 +216,16 @@ public:
         cacheIndexGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(cache_index));
 
         queryGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(query));
+        partialGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(query));
         queryRopeGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(query_rope));
         kvCacheOutGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(kv_cache_updated));
         krCacheOutGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(kr_cache_updated));
+        narrow_ = reuse_ && tiling->wsMat2Off == 0;
+        splitKr_ = narrow_ || (reuse_ && nHeads_ == 4);
+        if (reuse_) {
+            const int64_t width = nHeads_ * hckv_;
+            hold_ = static_cast<int32_t>((t_ * (hcq_ + nHeads_ * (d_ + dr_)) + width - 1) / width);
+        }
         copyKvCache_ = (kv_cache != kv_cache_updated);
         copyKrCache_ = (kr_cache != kr_cache_updated);
 
@@ -184,8 +234,10 @@ public:
         wsMat2Gm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(userWs + tiling->wsMat2Off));
         wsMat4Gm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(userWs + tiling->wsMat4Off));
 
-        pipe_.InitBuffer(ubBuf_, UB_BYTES);
-        InitRopeGatherIdx();
+        if (!tiling->cubeFront) {
+            pipe_.InitBuffer(ubBuf_, UB_BYTES);
+            InitRopeGatherIdx();
+        }
     }
 
     __aicore__ inline void Process()
@@ -193,13 +245,27 @@ public:
         if ASCEND_IS_AIC {           // the kernel is launched like a cube kernel, but the AI cores have no work
             return;
         }
+        if (cubeFront_) {
+            InitRopeGatherIdx();
+        }
         CopyCache();
+        if (narrow_) {
+            NarrowProjection();
+            return;
+        }
         StageMatmul1And4();
-        BarrierSw(MAGIC_B1, true);
+        SyncVectors();
         StageNorm1();
-        BarrierSw(MAGIC_B1 + 1, false);
+        if (reuse_) {
+            StageNorm2Rope2();
+        }
+        SyncVectors();
         StageMatmul2();
-        BarrierSw(MAGIC_B1 + 2, false);
+        SyncVectors();
+        if (reuse_) {
+            FinishInOutput();
+            return;
+        }
         StageRope1();
         StageNorm2Rope2();
         StageMatmul3();
@@ -237,7 +303,14 @@ private:
                         static_cast<int32_t>(he_));
             } else {
                 const int32_t c0 = (g - g1) * CGB;
-                GemmSeq(tokenXGm_, r0, 0, he_, wDkvKrGm_, c0, hckv_ + dr_, wsMat4Gm_, r0, c0, hckv_ + dr_, rows,
+                if (splitKr_ && c0 == hckv_) {
+                    // The tail of query_rope is free until the RoPE pass.
+                    GemmSeq(tokenXGm_, r0, 0, he_, wDkvKrGm_, c0, hckv_ + dr_, queryRopeGm_,
+                            t_ * (nHeads_ - 1), 0, dr_, rows, static_cast<int32_t>(he_));
+                    continue;
+                }
+                GemmSeq(tokenXGm_, r0, 0, he_, wDkvKrGm_, c0, hckv_ + dr_, wsMat4Gm_, r0, c0,
+                        splitKr_ ? hckv_ : hckv_ + dr_, rows,
                         static_cast<int32_t>(he_));
             }
         }
@@ -269,15 +342,15 @@ private:
 
     __aicore__ inline void StageRope1()
     {
-        const int64_t stride = nHeads_ * (d_ + dr_);
-        for (int64_t row = aivIdx_; row < t_; row += aivNum_) {
-            for (int64_t h = 0; h < nHeads_; ++h) {
-                RopeRow(wsMat2Gm_, row * stride + h * (d_ + dr_) + d_, row, queryRopeGm_, (row * nHeads_ + h) * dr_);
-            }
+        // Heads are independent. Distribute them even when there are fewer
+        // tokens than AIVs, keeping each output vector under a single owner.
+        for (int64_t i = aivIdx_; i < t_ * nHeads_; i += aivNum_) {
+            RopeRow(wsMat2Gm_, i * (d_ + dr_) + d_, i / nHeads_, queryRopeGm_, i * dr_);
         }
     }
 
-    // Tokens are assigned by cache slot so that tokens sharing a slot are written in token order (last one wins).
+    // Short inputs check later indices in UB and only process the last
+    // occurrence. Long inputs assign all writes for a slot to the same AIV.
     __aicore__ inline void StageNorm2Rope2()
     {
         if (t_ <= 0) {
@@ -288,16 +361,192 @@ private:
         DataCopyPadExtParams<int64_t> padExt{false, 0, 0, 0};
         DataCopyPad(cacheIdxUb, cacheIndexGm_, padP, padExt);
         PipeBarrier<PIPE_ALL>();
-        const int64_t stride = hckv_ + dr_;
-        for (int64_t row = 0; row < t_; ++row) {
+        const int64_t stride = splitKr_ ? hckv_ : hckv_ + dr_;
+        const bool shortInput = t_ <= 64;
+        for (int64_t row = shortInput ? aivIdx_ : 0; row < t_; row += shortInput ? aivNum_ : 1) {
             const int64_t dst = cacheIdxUb.GetValue(row);
-            if ((dst % aivNum_) != aivIdx_) {
+            if (shortInput) {
+                bool replaced = false;
+                for (int64_t next = row + 1; next < t_; ++next) {
+                    if (cacheIdxUb.GetValue(next) == dst) {
+                        replaced = true;
+                        break;
+                    }
+                }
+                if (replaced) {
+                    continue;
+                }
+            } else if ((dst % aivNum_) != aivIdx_) {
                 continue;
             }
             RmsNormRow(wsMat4Gm_, row * stride, static_cast<int32_t>(hckv_), gammaCkvGm_, epsCkv_, kvCacheOutGm_,
                        dst * hckv_);
-            RopeRow(wsMat4Gm_, row * stride + hckv_, row, krCacheOutGm_, dst * dr_);
+            if (splitKr_) {
+                RopeRow(queryRopeGm_, (t_ * (nHeads_ - 1) + row) * dr_, row, krCacheOutGm_, dst * dr_);
+            } else {
+                RopeRow(wsMat4Gm_, row * stride + hckv_, row, krCacheOutGm_, dst * dr_);
+            }
         }
+    }
+
+    // [146,162) KiB holds up to two S1/S4 tiles. [162,170) holds
+    // the S2 slice accumulated across batches. All three fit for T<=64.
+    __aicore__ inline void NarrowProjection()
+    {
+        defer_ = true;
+        hold_ = static_cast<int32_t>(t_);
+        if (!cubeFront_) {
+            StageMatmul1And4();
+        }
+        // Each AIV publishes its own UB slice. Cross-core reads begin only
+        // after the barrier following the first Query store.
+        PipeBarrier<PIPE_ALL>();
+        LocalTensor<bfloat16_t> first = ubBuf_.Get<bfloat16_t>()[146 * 512];
+        LocalTensor<bfloat16_t> second = ubBuf_.Get<bfloat16_t>()[162 * 512];
+        const int32_t batch = static_cast<int32_t>(t_ * nHeads_ / 3);
+        const int64_t cols = nHeads_ * (d_ + dr_);
+        const int32_t col = aivIdx_ * CGB;
+        DataCopyParams cp;
+        cp.blockLen = 4;
+        cp.srcStride = 0;
+        // Assign idle AIVs to disjoint row stripes of the same S2 column.
+        // Keep each stripe at its original row offset until KV has consumed Query.
+        const int32_t groups = static_cast<int32_t>(cols / CGB);
+        // A pair of AIVs computes the two independent 768-term panels.
+        // One FP32 intermediate must fit over the retired BF16 S1 batch.
+        const bool split = cols * 2 <= hcq_ && groups * 2 <= aivNum_;
+        const int32_t workers = split ? aivNum_ / (groups * 2) : (t_ >= 48 ? aivNum_ / groups : 1);
+        const int32_t team = workers * groups;
+        const bool upper = split && aivIdx_ >= team;
+        const int32_t stripe = (aivIdx_ - (upper ? team : 0)) / groups;
+        const int32_t s2Col = (aivIdx_ % groups) * CGB;
+        // Cache up to sixteen normalized half-rows in [104,128) KiB.
+        // Reuse Query for a second exchange when FP32 panels exceed its width.
+        const bool stage = split && batch < t_ && t_ <= workers * 16;
+        const int32_t height = stage ? static_cast<int32_t>((t_ + workers - 1) / workers) :
+                               ((batch < t_ ? batch : static_cast<int32_t>(t_)) + workers * 8 - 1)
+                               / (workers * 8) * 8;
+        const int32_t row = stripe * height;
+        for (int32_t pos = 0; pos < t_; pos += batch) {
+            int32_t rows = t_ - pos < batch ? static_cast<int32_t>(t_) - pos : batch;
+            int32_t start = pos;
+            if (col < hcq_) {
+                cp.blockCount = static_cast<uint16_t>(rows);
+                cp.dstStride = static_cast<uint16_t>((hcq_ - CGB) / 16);
+                DataCopy(queryGm_[col], first[start * CGB], cp);
+            }
+            SyncVectors();
+            for (int32_t r = aivIdx_; r < rows; r += aivNum_) {
+                RmsNormRow(queryGm_, r * hcq_, static_cast<int32_t>(hcq_), gammaCqGm_, epsCq_, queryGm_, r * hcq_);
+            }
+            SyncVectors();
+            if (stage) {
+                const int32_t lo = start > row ? start : row;
+                const int32_t hi = start + rows < row + height ? start + rows : row + height;
+                if (lo < hi) {
+                    DataCopyParams halfRows;
+                    halfRows.blockCount = static_cast<uint16_t>(hi - lo);
+                    halfRows.blockLen = 48;
+                    halfRows.srcStride = 48;
+                    halfRows.dstStride = 0;
+                    DataCopy(ubBuf_.Get<bfloat16_t>()[104 * 512 + (lo - row) * 768],
+                             queryGm_[(lo - start) * hcq_ + (upper ? 768 : 0)], halfRows);
+                }
+                SyncVectors();
+                if (start + rows < t_) {
+                    continue;
+                }
+                start = 0;
+                rows = static_cast<int32_t>(t_);
+                idxRpad_ = 0;
+            }
+            if (row < rows) {
+                hold_ = rows - row < height ? rows - row : height;
+                pending_ = 16 * 512 + (start + row) * CGB;
+                const int32_t k = upper ? 768 : 0;
+                localS2_ = stage;
+                GemmSeq(queryGm_, row, k, hcq_, wUqQrGm_, k * cols + s2Col, cols, queryGm_, 0,
+                        s2Col, cols, hold_, split ? 768 : static_cast<int32_t>(hcq_));
+                localS2_ = false;
+            }
+            if (split) {
+                SyncVectors();
+                LocalTensor<float> panel = ubBuf_.Get<float>()[OFF_CACHE_IDX / 4];
+                const int32_t capacity = stage ? static_cast<int32_t>(nHeads_ * hckv_ / (2 * CGB)) : groups;
+                for (int32_t begin = 0; begin < groups; begin += capacity) {
+                    if (begin > 0) {
+                        SyncVectors();
+                    }
+                    const int32_t group = s2Col / CGB - begin;
+                    const bool active = row < rows && group >= 0 && group < capacity;
+                    const int32_t base = (group * rows + row) * CGB;
+                    if (!upper && active) {
+                        DataCopy(partialGm_[base], panel, hold_ * CGB);
+                    }
+                    SyncVectors();
+                    if (upper && active) {
+                        LocalTensor<float> lo = ubBuf_.Get<float>();
+                        DataCopy(lo, partialGm_[base], hold_ * CGB);
+                        PipeBarrier<PIPE_ALL>();
+                        Add(lo, lo, panel, hold_ * CGB);
+                        PipeBarrier<PIPE_V>();
+                        Cast(second[(start + row) * CGB], lo, RoundMode::CAST_RINT, hold_ * CGB);
+                    }
+                }
+            }
+            SyncVectors();
+        }
+        // Publish the KV projection only after the last S1 consumer is done.
+        cp.blockCount = static_cast<uint16_t>(t_);
+        cp.dstStride = static_cast<uint16_t>((hckv_ - CGB) / 16);
+        for (int32_t g = aivIdx_; g < 33; g += aivNum_) {
+            if (g < 24) {
+                continue;
+            }
+            const int32_t off = (g / aivNum_) * static_cast<int32_t>(t_) * CGB;
+            if (g == 32) {
+                DataCopy(queryRopeGm_[t_ * (nHeads_ - 1) * dr_], first[off], static_cast<int32_t>(t_) * CGB);
+            } else {
+                DataCopy(queryGm_[(g - 24) * CGB], first[off], cp);
+            }
+        }
+        SyncVectors();
+        StageNorm2Rope2();
+        SyncVectors();
+        cp.dstStride = static_cast<uint16_t>((cols - CGB) / 16);
+        const int32_t step = stage ? static_cast<int32_t>(t_) : batch;
+        for (int32_t start = 0; start < t_; start += step) {
+            const int32_t rows = t_ - start < step ? static_cast<int32_t>(t_) - start : step;
+            if ((!split || upper) && row < rows) {
+                cp.blockCount = static_cast<uint16_t>(rows - row < height ? rows - row : height);
+                DataCopy(queryGm_[(start + row) * cols + s2Col], second[(start + row) * CGB], cp);
+            }
+        }
+        SyncVectors();
+        hold_ = static_cast<int32_t>(t_);
+        pending_ = 0;
+        FinishInOutput();
+    }
+
+    // With hardware synchronization all of query_rope is available to RoPE.
+    __aicore__ inline void FinishInOutput()
+    {
+        StageRope1();
+        defer_ = true;
+        StageMatmul3();
+        SyncVectors();
+        LocalTensor<bfloat16_t> saved = ubBuf_.Get<bfloat16_t>()[146 * 1024 / 2];
+        DataCopyParams cp;
+        cp.blockCount = static_cast<uint16_t>(hold_);
+        cp.blockLen = 4;
+        cp.srcStride = 0;
+        cp.dstStride = static_cast<uint16_t>(nHeads_ * 32 - 4);
+        int32_t offset = 0;
+        for (int64_t g = aivIdx_; g < nHeads_ * 8; g += aivNum_) {
+            DataCopy(queryGm_[g * 64], saved[offset], cp);
+            offset += hold_ * 64;
+        }
+        PipeBarrier<PIPE_ALL>();
     }
 
     __aicore__ inline void StageMatmul3()
@@ -321,12 +570,21 @@ private:
     __aicore__ inline void CopyCache()
     {
         LocalTensor<bfloat16_t> buf = ubBuf_.Get<bfloat16_t>();
-        for (int64_t r = aivIdx_; r < totalCacheRows_; r += aivNum_) {
+        if ((!copyKvCache_ && !copyKrCache_) || totalCacheRows_ <= 0) {
+            return;
+        }
+        // The first global barrier separates this copy from all cache updates.
+        // Contiguous slices allow one DMA per 32 rows (32 KiB for KV).
+        const int64_t per = (totalCacheRows_ + aivNum_ - 1) / aivNum_;
+        const int64_t first = aivIdx_ * per;
+        const int64_t end = first + per < totalCacheRows_ ? first + per : totalCacheRows_;
+        for (int64_t r = first; r < end; r += 32) {
+            const int64_t rows = end - r < 32 ? end - r : 32;
             if (copyKvCache_) {
-                CopyRow(kvCacheGm_, r * hckv_, kvCacheOutGm_, r * hckv_, static_cast<int32_t>(hckv_), buf);
+                CopyRow(kvCacheGm_, r * hckv_, kvCacheOutGm_, r * hckv_, static_cast<int32_t>(rows * hckv_), buf);
             }
             if (copyKrCache_) {
-                CopyRow(krCacheGm_, r * dr_, krCacheOutGm_, r * dr_, static_cast<int32_t>(dr_), buf);
+                CopyRow(krCacheGm_, r * dr_, krCacheOutGm_, r * dr_, static_cast<int32_t>(rows * dr_), buf);
             }
         }
         PipeBarrier<PIPE_ALL>();
@@ -345,99 +603,20 @@ private:
     }
 
     // ---------------------------------------------------------------------------------------------
-    // Cross-core barrier in the user workspace.
-    //
-    // The hardware flag SyncAll() does not work for this kernel: when the operator is launched on the vector
-    // cores only, every block stops with error 507035 at its first WAIT_FLAG_DEV (with or without a system
-    // workspace, even for a kernel that does nothing else). So slot `b` of the flag area, one 32-byte block that
-    // only block `b` writes (no two blocks share a cache line), holds the number of the last barrier the block has
-    // entered, and a barrier is passed once every slot has reached its number. The numbers grow from barrier to
-    // barrier, so a block that is still polling an earlier barrier is not held up by blocks that are already
-    // further.
-    // The workspace is not cleared between launches: on entry it may hold zeros, the slots of an earlier launch
-    // or leftovers of another operator. The first barrier therefore starts with every block clearing its own
-    // slot. A block whose slot was zero from the outset cannot tell the others' stale zeros from cleared ones, so
-    // it goes on as soon as every other slot is either clear or already waiting for this barrier.
-    // ---------------------------------------------------------------------------------------------
-    __aicore__ inline void BarrierSw(int32_t value, bool first)
+    // FFTS mode 0 synchronizes the AIVs in this mixed launch.
+    __aicore__ inline void SyncVectors()
     {
-        LocalTensor<int32_t> slots = ubBuf_.Get<int32_t>()[OFF_FLAGS / 4];
-        LocalTensor<int32_t> own = slots[aivNum_ * FLAG_STRIDE];
-        if (first) {
-            WriteFlag(own, 0);
-            bool done = false;
-            while (!done) {
-                ReadFlags(slots);
-                bool allClear = true;
-                bool othersClearOrWaiting = true;
-                for (int32_t c = 0; c < aivNum_; ++c) {
-                    const int32_t v = slots.GetValue(c * FLAG_STRIDE);
-                    if (v != 0) {
-                        allClear = false;
-                        if (v != value) {
-                            othersClearOrWaiting = false;
-                        }
-                    }
-                }
-                done = allClear || (othersClearOrWaiting && slots.GetValue(aivIdx_ * FLAG_STRIDE) == 0);
-                DoneReading(slots);
-            }
-        }
-        WriteFlag(own, value);
-        bool done = false;
-        while (!done) {
-            ReadFlags(slots);
-            done = true;
-            for (int32_t c = 0; c < aivNum_; ++c) {
-                if (slots.GetValue(c * FLAG_STRIDE) < value) {
-                    done = false;
-                    break;
-                }
-            }
-            DoneReading(slots);
-        }
+        PipeBarrier<PIPE_ALL>();
+        CrossCoreSetFlag<0x0, PIPE_MTE3>(6);
+        CrossCoreWaitFlag(6);
     }
 
-    __aicore__ inline void WriteFlag(const LocalTensor<int32_t>& own, int32_t value)
-    {
-        PipeBarrier<PIPE_ALL>();     // the stage's stores have landed before the slot announces them
-        own.SetValue(0, value);
-        SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
-        WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
-        DataCopyParams p;
-        p.blockCount = 1;
-        p.blockLen = 1;
-        p.srcStride = 0;
-        p.dstStride = 0;
-        DataCopy(flagGm_[aivIdx_ * FLAG_STRIDE], own, p);
-    }
-
-    // All slots go through MTE2: scalar loads from GM would need cache invalidation to see the other blocks.
-    __aicore__ inline void ReadFlags(const LocalTensor<int32_t>& slots)
-    {
-        DataCopyParams p;
-        p.blockCount = static_cast<uint16_t>(aivNum_);
-        p.blockLen = 1;
-        p.srcStride = 0;
-        p.dstStride = 0;
-        DataCopy(slots, flagGm_, p);
-        SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
-        WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
-    }
-
-    __aicore__ inline void DoneReading(const LocalTensor<int32_t>& slots)
-    {
-        SetFlag<HardEvent::S_MTE2>(EVENT_ID0);
-        WaitFlag<HardEvent::S_MTE2>(EVENT_ID0);
-    }
-
-    // ---------------------------------------------------------------------------------------------
     // BLAS-order fp32 matmul: C[rows, 64] = A[rows, K] * B[K, 64].  The K range is split into panels (PanelLen); every
     // output is the sequential chain of the first panel's products (one rounding per product, k ascending), and each
     // following panel's chain is added to the running sum with one rounding.
     //
     // Per k step the row scalars x[r, k] are broadcast with Brcb into one 32-byte block per row; a single strided
-    // Mul + Add then do pan[r, :] += w[k, :] * x[r, k] for all rows (one repeat per row, source-1 block stride 0, so
+    // MulAddDst then does pan[r, :] += w[k, :] * x[r, k] for all rows (one repeat per row, source-1 block stride 0, so
     // every lane of a repeat reads the same broadcast block). A and B stream through double-buffered chunks of CK
     // k rows; A is loaded as [row][k] and transposed by a Gather.
     // ---------------------------------------------------------------------------------------------
@@ -457,42 +636,165 @@ private:
         return rem;
     }
 
+    // Keep broadcast strides and repeat counts constant in the short-row hot loop.
+    template <int32_t Rows>
+    __aicore__ inline void AccumulateShort(LocalTensor<float> pan, LocalTensor<float> wf,
+                                            LocalTensor<float> xbc, int32_t depth, BinaryRepeatParams mp)
+    {
+        for (int32_t kk = 0; kk < depth; kk += 16) {
+            #pragma unroll
+            for (int32_t j = 0; j < 16; ++j) {
+                MulAddDst(pan, wf[(kk + j) * CGB], xbc[(kk + j) * Rows * 8],
+                          static_cast<uint64_t>(64), static_cast<uint8_t>(Rows), mp);
+                PipeBarrier<PIPE_V>();
+            }
+        }
+    }
+
+    __aicore__ inline void LoadPanels(const GlobalTensor<bfloat16_t>& b, int64_t col, int64_t ldb,
+                                      int32_t rows, int32_t chunk)
+    {
+        const int32_t slot = chunk & 1;
+        LocalTensor<bfloat16_t> wb = ubBuf_.Get<bfloat16_t>()[slot * 7 * 16 * CGB];
+        LocalTensor<bfloat16_t> xb = ubBuf_.Get<bfloat16_t>()[112 * 512 + slot * 7 * 16 * 4];
+        DataCopyParams pw;
+        pw.blockCount = 16;
+        pw.blockLen = 4;
+        pw.srcStride = static_cast<uint16_t>((ldb - CGB) / 16);
+        pw.dstStride = 0;
+        for (int32_t j = 0; j < 7; ++j) {
+            DataCopy(wb[j * 16 * CGB], b[(j * 1024 + chunk * 16) * ldb + col], pw);
+        }
+        DataCopyParams px;
+        px.blockCount = 7;
+        px.blockLen = 1;
+        px.srcStride = 63;
+        px.dstStride = 0;
+        for (int32_t r = 0; r < rows; ++r) {
+            DataCopy(xb[r * 7 * 16], tokenXGm_[r * he_ + chunk * 16], px);
+        }
+        SetFlag<HardEvent::MTE2_V>(static_cast<event_t>(EVENT_ID0 + slot));
+    }
+
+    // For up to four tokens the seven 1024-term panels can be accumulated
+    // independently. WB[0,28), WF[56,84), XB[112,114), broadcast[116,130),
+    // saved tiles[146,147), XF[150,152), sums[154,161) in KiB.
+    __aicore__ inline void ProjectPanels(const GlobalTensor<bfloat16_t>& b, int64_t col, int64_t ldb,
+                                         int32_t rows, const GlobalTensor<bfloat16_t>& dst,
+                                         int64_t offset, int64_t ldc)
+    {
+        const int32_t tile = rows * CGB;
+        LocalTensor<float> wf = ubBuf_.Get<float>()[56 * 256];
+        LocalTensor<float> bc = ubBuf_.Get<float>()[116 * 256];
+        LocalTensor<float> xf = ubBuf_.Get<float>()[150 * 256];
+        LocalTensor<float> sums = ubBuf_.Get<float>()[154 * 256];
+        Duplicate(sums, 0.0f, 7 * tile);
+        PipeBarrier<PIPE_ALL>();
+        BinaryRepeatParams mp;
+        mp.dstBlkStride = 1;
+        mp.src0BlkStride = 1;
+        mp.src1BlkStride = 0;
+        mp.dstRepStride = static_cast<uint8_t>(8 * rows);
+        mp.src0RepStride = 128;
+        mp.src1RepStride = static_cast<uint8_t>(16 * rows);
+        BrcbRepeatParams bp;
+        bp.dstBlkStride = rows;
+        bp.dstRepStride = rows * 8;
+        LoadPanels(b, col, ldb, rows, 0);
+        for (int32_t c = 0; c < 64; ++c) {
+            const int32_t slot = c & 1;
+            if (c < 63) {
+                if (c > 0) {
+                    WaitFlag<HardEvent::V_MTE2>(static_cast<event_t>(EVENT_ID0 + (slot ^ 1)));
+                }
+                LoadPanels(b, col, ldb, rows, c + 1);
+            }
+            WaitFlag<HardEvent::MTE2_V>(static_cast<event_t>(EVENT_ID0 + slot));
+            Cast(wf, ubBuf_.Get<bfloat16_t>()[slot * 7 * 16 * CGB], RoundMode::CAST_NONE, 7 * 16 * CGB);
+            Cast(xf, ubBuf_.Get<bfloat16_t>()[112 * 512 + slot * 7 * 16 * 4], RoundMode::CAST_NONE, rows * 7 * 16);
+            SetFlag<HardEvent::V_MTE2>(static_cast<event_t>(EVENT_ID0 + slot));
+            PipeBarrier<PIPE_V>();
+            for (int32_t r = 0; r < rows; ++r) {
+                Brcb(bc[r * 8], xf[r * 112], static_cast<uint8_t>(14), bp);
+            }
+            PipeBarrier<PIPE_V>();
+            for (int32_t k = 0; k < 16; ++k) {
+                // One repeat per independent panel, with a 16x64 FP32
+                // weight stride (128 blocks) and one broadcast scalar per row.
+                for (int32_t r = 0; r < rows; ++r) {
+                    MulAddDst(sums[r * CGB], wf[k * CGB], bc[(k * rows + r) * 8],
+                              static_cast<uint64_t>(64), static_cast<uint8_t>(7), mp);
+                }
+                PipeBarrier<PIPE_V>();
+            }
+        }
+        WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+        for (int32_t j = 1; j < 7; ++j) {
+            Add(sums, sums, sums[j * tile], tile);
+            PipeBarrier<PIPE_V>();
+        }
+        LocalTensor<bfloat16_t> result = ubBuf_.Get<bfloat16_t>()[defer_ ? 146 * 512 + pending_ : 0];
+        Cast(result, sums, RoundMode::CAST_RINT, tile);
+        PipeBarrier<PIPE_ALL>();
+        if (defer_) {
+            pending_ += tile;
+        } else {
+            DataCopyParams cp;
+            cp.blockCount = static_cast<uint16_t>(rows);
+            cp.blockLen = 4;
+            cp.srcStride = 0;
+            cp.dstStride = static_cast<uint16_t>((ldc - CGB) / 16);
+            DataCopy(dst[offset], result, cp);
+            PipeBarrier<PIPE_ALL>();
+        }
+    }
+
     __aicore__ inline void GemmSeq(
         const GlobalTensor<bfloat16_t>& aGm, int64_t aRow0, int64_t aCol0, int64_t lda,
         const GlobalTensor<bfloat16_t>& bGm, int64_t bCol0, int64_t ldb,
         const GlobalTensor<bfloat16_t>& cGm, int64_t cRow0, int64_t cCol0, int64_t ldc,
         int32_t rows, int32_t kTotal)
     {
+        if (t_ <= 4 && kTotal == 7168) {
+            ProjectPanels(bGm, bCol0, ldb, rows, cGm, cRow0 * ldc + cCol0, ldc);
+            return;
+        }
+        const int32_t depth = ChunkDepth(rows);
+        // Brcb needs eight-row alignment. Accumulate only live rows.
         const int32_t rpad = (rows + 7) & ~7;
         const int32_t accElems = rpad * CGB;
-        BuildTransposeIdx(rpad);
+        // Broadcast each short row directly into K-major blocks. At 16 rows
+        // and depth 64 this layout ends at 102 KiB, below the flags.
+        const bool strided = rows <= 16;
+        if (!strided) {
+            BuildTransposeIdx(rpad);
+        }
 
         const int32_t offAcc = 0;
-        const int32_t offTmp = offAcc + accElems * 4;
-        const int32_t offXbc = offTmp + accElems * 4;
-        const int32_t offOut = offXbc + rpad * 8 * 4;
+        const int32_t offXbc = offAcc + accElems * 4;
+        const int32_t offOut = offXbc + (strided ? depth * rows : 8 * rpad) * 8 * 4;
         const int32_t offWb = offOut + accElems * 2;
-        const int32_t offWf = offWb + 2 * CK * CGB * 2;
-        const int32_t offXb = offWf + 2 * CK * CGB * 4;
-        const int32_t offXf = offXb + 2 * rpad * CK * 2;
-        const int32_t offXT = offXf + 2 * rpad * CK * 4;
+        const int32_t offWf = offWb + 2 * depth * CGB * 2;
+        const int32_t offXb = offWf + 2 * depth * CGB * 4;
+        const int32_t offXf = offXb + 2 * rpad * depth * 2;
+        const int32_t offXT = offXf + 2 * rpad * depth * 4;
         const int32_t offPan = OFF_CACHE_IDX;   // cache_index buffer: not in use during the matmul stages
 
         LocalTensor<float> acc = ubBuf_.Get<float>()[offAcc / 4];
         LocalTensor<float> pan = ubBuf_.Get<float>()[offPan / 4];   // sum of the current panel
-        LocalTensor<float> tmp = ubBuf_.Get<float>()[offTmp / 4];
         LocalTensor<float> xbc = ubBuf_.Get<float>()[offXbc / 4];
         LocalTensor<bfloat16_t> outB = ubBuf_.Get<bfloat16_t>()[offOut / 2];
         LocalTensor<float> xT = ubBuf_.Get<float>()[offXT / 4];
         LocalTensor<uint32_t> idx = ubBuf_.Get<uint32_t>()[OFF_TRANS_IDX / 4];
         LocalTensor<bfloat16_t> wb0 = ubBuf_.Get<bfloat16_t>()[offWb / 2];
-        LocalTensor<bfloat16_t> wb1 = wb0[CK * CGB];
+        LocalTensor<bfloat16_t> wb1 = wb0[depth * CGB];
         LocalTensor<float> wf0 = ubBuf_.Get<float>()[offWf / 4];
-        LocalTensor<float> wf1 = wf0[CK * CGB];
+        LocalTensor<float> wf1 = wf0[depth * CGB];
         LocalTensor<bfloat16_t> xb0 = ubBuf_.Get<bfloat16_t>()[offXb / 2];
-        LocalTensor<bfloat16_t> xb1 = xb0[rpad * CK];
+        LocalTensor<bfloat16_t> xb1 = xb0[rpad * depth];
         LocalTensor<float> xf0 = ubBuf_.Get<float>()[offXf / 4];
-        LocalTensor<float> xf1 = xf0[rpad * CK];
+        LocalTensor<float> xf1 = xf0[rpad * depth];
 
         BinaryRepeatParams mp;                  // repeat r = row r; src1: every block reads broadcast block r
         mp.dstBlkStride = 1;
@@ -509,14 +811,14 @@ private:
         ap.src0RepStride = 8;
         ap.src1RepStride = 8;
         BrcbRepeatParams bp;                    // 8 scalars -> 8 blocks
-        bp.dstBlkStride = 1;
-        bp.dstRepStride = 8;
+        bp.dstBlkStride = strided ? static_cast<uint8_t>(rows) : 1;
+        bp.dstRepStride = strided ? static_cast<uint8_t>(rows * 8) : 8;
 
-        Duplicate(acc, 0.0f, accElems);
-        Duplicate(pan, 0.0f, accElems);
+        Duplicate(acc, 0.0f, rows * CGB);
+        Duplicate(pan, 0.0f, rows * CGB);
         int32_t panelEnd = PanelLen(0, kTotal);
 
-        const int32_t nChunk = kTotal / CK;
+        const int32_t nChunk = kTotal / depth;
         const int64_t aOff = aRow0 * lda + aCol0;
         GemmLoadChunk(aGm, aOff, lda, rows, bGm, bCol0, ldb, 0, xb0, xb1, wb0, wb1);
         for (int32_t ci = 0; ci < nChunk; ++ci) {
@@ -533,30 +835,71 @@ private:
             const LocalTensor<bfloat16_t>& xb = (cur == 0) ? xb0 : xb1;
             const LocalTensor<float>& wf = (cur == 0) ? wf0 : wf1;
             const LocalTensor<float>& xf = (cur == 0) ? xf0 : xf1;
-            Cast(wf, wb, RoundMode::CAST_NONE, CK * CGB);
-            Cast(xf, xb, RoundMode::CAST_NONE, rpad * CK);
-            PipeBarrier<PIPE_V>();
-            Gather(xT, xf, idx, 0, rpad * CK);
-            PipeBarrier<PIPE_V>();
+            Cast(wf, wb, RoundMode::CAST_NONE, depth * CGB);
+            if (localS2_) {
+                UnaryRepeatParams cast;
+                cast.dstBlkStride = 1;
+                cast.srcBlkStride = 1;
+                cast.dstRepStride = 8;
+                cast.srcRepStride = 48;
+                Cast(xf, ubBuf_.Get<bfloat16_t>()[104 * 512 + ci * 64], RoundMode::CAST_NONE,
+                     static_cast<uint64_t>(64), static_cast<uint8_t>(rows), cast);
+            } else {
+                Cast(xf, xb, RoundMode::CAST_NONE, rows * depth);
+            }
+            // The DMA buffers are dead as soon as both casts are issued.
             SetFlag<HardEvent::V_MTE2>(static_cast<event_t>(EVENT_ID0 + cur));
-            for (int32_t kk = 0; kk < CK; ++kk) {
-                const int32_t k = ci * CK + kk;
-                if (k == panelEnd) {
-                    // acc = fl(acc + pan) with one rounding, then the next panel starts from zero
-                    Add(acc, acc, pan, static_cast<uint64_t>(64), static_cast<uint8_t>(rpad), ap);
-                    PipeBarrier<PIPE_V>();
-                    Duplicate(pan, 0.0f, accElems);
-                    PipeBarrier<PIPE_V>();
-                    panelEnd = k + PanelLen(k, kTotal);
+            PipeBarrier<PIPE_V>();
+            if (strided) {
+                for (int32_t r = 0; r < rows; ++r) {
+                    Brcb(xbc[r * 8], xf[r * depth], static_cast<uint8_t>(depth / 8), bp);
                 }
-                for (int32_t rb = 0; rb < rpad; rb += 8) {
-                    Brcb(xbc[rb * 8], xT[kk * rpad + rb], 1, bp);
+            } else {
+                Gather(xT, xf, idx, 0, rpad * depth);
+            }
+            PipeBarrier<PIPE_V>();
+            // K is 7168, 1536 or D (64/128/256). Panel sizes are 1024,
+            // 768 or D respectively, so every boundary is a depth multiple.
+            if (ci * depth == panelEnd) {
+                Add(acc, acc, pan, static_cast<uint64_t>(64), static_cast<uint8_t>(rows), ap);
+                PipeBarrier<PIPE_V>();
+                Duplicate(pan, 0.0f, rows * CGB);
+                PipeBarrier<PIPE_V>();
+                panelEnd += PanelLen(ci * depth, kTotal);
+            }
+            if (rows == 1) {
+                AccumulateShort<1>(pan, wf, xbc, depth, mp);
+                continue;
+            }
+            if (rows == 2) {
+                AccumulateShort<2>(pan, wf, xbc, depth, mp);
+                continue;
+            }
+            if (rows == 4) {
+                AccumulateShort<4>(pan, wf, xbc, depth, mp);
+                continue;
+            }
+            if (rows == 8) {
+                AccumulateShort<8>(pan, wf, xbc, depth, mp);
+                continue;
+            }
+            if (rows == 16) {
+                AccumulateShort<16>(pan, wf, xbc, depth, mp);
+                continue;
+            }
+            // Eight consecutive K rows share one broadcast. At most 64 repeats.
+            for (int32_t kk = 0; kk < depth; kk += 8) {
+                if (!strided) {
+                    Brcb(xbc, xT[kk * rpad], static_cast<uint8_t>(rpad), bp);
+                    PipeBarrier<PIPE_V>();
                 }
-                PipeBarrier<PIPE_V>();
-                Mul(tmp, wf[kk * CGB], xbc, static_cast<uint64_t>(64), static_cast<uint8_t>(rpad), mp);
-                PipeBarrier<PIPE_V>();
-                Add(pan, pan, tmp, static_cast<uint64_t>(64), static_cast<uint8_t>(rpad), ap);
-                PipeBarrier<PIPE_V>();
+                // BF16 products fit in fp32 for the specified range. Preserve K order.
+                #pragma unroll
+                for (int32_t j = 0; j < 8; ++j) {
+                    MulAddDst(pan, wf[(kk + j) * CGB], xbc[(strided ? (kk + j) * rows : j * rpad) * 8],
+                              static_cast<uint64_t>(64), static_cast<uint8_t>(rows), mp);
+                    PipeBarrier<PIPE_V>();
+                }
             }
         }
         // the "buffer consumed" flags of the last two chunks are not consumed inside the loop
@@ -564,10 +907,33 @@ private:
         if (nChunk >= 2) {
             WaitFlag<HardEvent::V_MTE2>(static_cast<event_t>(EVENT_ID0 + ((nChunk - 2) & 1)));
         }
-        Add(acc, acc, pan, static_cast<uint64_t>(64), static_cast<uint8_t>(rpad), ap);   // the last panel
+        if (kTotal == 768) {
+            // NarrowProjection combines this partial sum before BF16 rounding.
+            return;
+        }
+        Add(acc, acc, pan, static_cast<uint64_t>(64), static_cast<uint8_t>(rows), ap);   // the last panel
         PipeBarrier<PIPE_V>();
 
-        Cast(outB, acc, RoundMode::CAST_RINT, accElems);
+        // A fully deferred tile has no immediate GM consumer. Convert only the
+        // live rows so the padded tail cannot overwrite the next UB slice.
+        if (defer_ && hold_ == rows) {
+            LocalTensor<bfloat16_t> saved = ubBuf_.Get<bfloat16_t>()[146 * 512 + pending_];
+            Cast(saved, acc, RoundMode::CAST_RINT, rows * CGB);
+            PipeBarrier<PIPE_V>();
+            pending_ += rows * CGB;
+            return;
+        }
+        Cast(outB, acc, RoundMode::CAST_RINT, rows * CGB);
+        if (defer_) {
+            PipeBarrier<PIPE_V>();
+            LocalTensor<uint16_t> dst = ubBuf_.Get<uint16_t>()[146 * 1024 / 2 + pending_];
+            Or(dst, outB.ReinterpretCast<uint16_t>(), outB.ReinterpretCast<uint16_t>(), hold_ * CGB);
+            PipeBarrier<PIPE_V>();
+            pending_ += hold_ * CGB;
+            cRow0 += hold_;
+            rows -= hold_;
+            outB = outB[hold_ * CGB];
+        }
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
         DataCopyParams cp;
@@ -580,23 +946,26 @@ private:
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
     }
 
-    // Copy chunk ci of A ([rows][CK], row stride lda) and of B ([CK][64], row stride ldb) into buffer ci & 1
+    // Copy chunk ci of A ([rows][depth], row stride lda) and of B ([depth][64], row stride ldb) into buffer ci & 1
     __aicore__ inline void GemmLoadChunk(
         const GlobalTensor<bfloat16_t>& aGm, int64_t aOff, int64_t lda, int32_t rows,
         const GlobalTensor<bfloat16_t>& bGm, int64_t bCol0, int64_t ldb, int32_t ci,
         const LocalTensor<bfloat16_t>& xb0, const LocalTensor<bfloat16_t>& xb1,
         const LocalTensor<bfloat16_t>& wb0, const LocalTensor<bfloat16_t>& wb1)
     {
+        const int32_t depth = ChunkDepth(rows);
         const int32_t cur = ci & 1;
-        const int64_t kc = static_cast<int64_t>(ci) * CK;
+        const int64_t kc = static_cast<int64_t>(ci) * depth;
         DataCopyParams xp;
         xp.blockCount = static_cast<uint16_t>(rows);
-        xp.blockLen = static_cast<uint16_t>(CK * 2 / 32);
-        xp.srcStride = static_cast<uint32_t>((lda - CK) * 2 / 32);
+        xp.blockLen = static_cast<uint16_t>(depth * 2 / 32);
+        xp.srcStride = static_cast<uint32_t>((lda - depth) * 2 / 32);
         xp.dstStride = 0;
-        DataCopy(cur == 0 ? xb0 : xb1, aGm[aOff + kc], xp);
+        if (!localS2_) {
+            DataCopy(cur == 0 ? xb0 : xb1, aGm[aOff + kc], xp);
+        }
         DataCopyParams wp;
-        wp.blockCount = static_cast<uint16_t>(CK);
+        wp.blockCount = static_cast<uint16_t>(depth);
         wp.blockLen = static_cast<uint16_t>(CGB * 2 / 32);
         wp.srcStride = static_cast<uint32_t>((ldb - CGB) * 2 / 32);
         wp.dstStride = 0;
@@ -607,14 +976,21 @@ private:
     // Gather offsets (bytes, as the Gather API expects) that transpose [row][k] into [k][row]
     __aicore__ inline void BuildTransposeIdx(int32_t rpad)
     {
+        const int32_t depth = ChunkDepth(rpad);
         if (idxRpad_ == rpad) {
             return;
         }
         LocalTensor<uint32_t> idx = ubBuf_.Get<uint32_t>()[OFF_TRANS_IDX / 4];
-        for (int32_t k = 0; k < CK; ++k) {
-            for (int32_t r = 0; r < rpad; ++r) {
-                idx.SetValue(k * rpad + r, static_cast<uint32_t>((r * CK + k) * 4));
-            }
+        // Construct one column, then double the number of populated columns
+        // per vector instruction. The row stride is a whole number of blocks.
+        for (int32_t r = 0; r < rpad; ++r) {
+            idx.SetValue(r, static_cast<uint32_t>(r * depth * 4));
+        }
+        PipeBarrier<PIPE_ALL>();
+        LocalTensor<int32_t> offsets = idx.ReinterpretCast<int32_t>();
+        for (int32_t k = 1; k < depth; k *= 2) {
+            Adds(offsets[k * rpad], offsets, k * 4, k * rpad);
+            PipeBarrier<PIPE_V>();
         }
         idxRpad_ = rpad;
         PipeBarrier<PIPE_ALL>();
@@ -715,50 +1091,7 @@ private:
         Duplicate(vecS, rms, n);
         Duplicate(vecSplit, 4097.0f, n);
         PipeBarrier<PIPE_V>();
-        Div(q0, xF, vecS, n);// approximate quotient
-        PipeBarrier<PIPE_V>();
-        Mul(qHi, q0, vecSplit, n);// Dekker split of q0 into 12-bit halves: p = C * q0, hi = p - (p - q0)
-        PipeBarrier<PIPE_V>();
-        Sub(qLo, qHi, q0, n);
-        PipeBarrier<PIPE_V>();
-        Sub(qHi, qHi, qLo, n);
-        PipeBarrier<PIPE_V>();
-        Sub(qLo, q0, qHi, n);
-        PipeBarrier<PIPE_V>();
-        Mul(dHi, vecS, vecSplit, n);// the same split of rms
-        PipeBarrier<PIPE_V>();
-        Sub(dLo, dHi, vecS, n);
-        PipeBarrier<PIPE_V>();
-        Sub(dHi, dHi, dLo, n);
-        PipeBarrier<PIPE_V>();
-        Sub(dLo, vecS, dHi, n);
-        PipeBarrier<PIPE_V>();
-        Mul(prod, q0, vecS, n);// fl(q0 * rms)
-        PipeBarrier<PIPE_V>();
-        Mul(t, qHi, dHi, n);// exact partial products
-        PipeBarrier<PIPE_V>();
-        Sub(t, t, prod, n);
-        PipeBarrier<PIPE_V>();
-        Mul(u, qHi, dLo, n);
-        PipeBarrier<PIPE_V>();
-        Add(t, t, u, n);
-        PipeBarrier<PIPE_V>();
-        Mul(u, qLo, dHi, n);
-        PipeBarrier<PIPE_V>();
-        Add(t, t, u, n);
-        PipeBarrier<PIPE_V>();
-        Mul(u, qLo, dLo, n);
-        PipeBarrier<PIPE_V>();
-        Add(t, t, u, n);// t = q0 * rms - prod
-        PipeBarrier<PIPE_V>();
-        Sub(u, xF, prod, n);// exact: prod is within an ulp of x
-        PipeBarrier<PIPE_V>();
-        Sub(u, u, t, n);// r = x - q0 * rms
-        PipeBarrier<PIPE_V>();
-        Div(corr, u, vecS, n);
-        PipeBarrier<PIPE_V>();
-        Add(out, q0, corr, n);// correctly rounded quotient, exact ties excepted
-        PipeBarrier<PIPE_V>();
+        NsMlaProlog::DivideRms(xF, vecS, vecSplit, q0, qHi, qLo, dHi, dLo, prod, t, u, corr, out, n);
         Mul(out, out, gF, n);
         PipeBarrier<PIPE_V>();
         Cast(xB, out, RoundMode::CAST_RINT, n);
@@ -833,14 +1166,25 @@ private:
         PipeBarrier<PIPE_ALL>();
     }
 
+    bool narrow_ = false;
+    bool reuse_ = false;
+    bool splitKr_ = false;
+    int32_t hold_ = 0;
+    bool localS2_ = false;
+    bool defer_ = false;
+    int32_t pending_ = 0;
+protected:
+    bool cubeFront_ = false;
     TPipe pipe_;
     TBuf<TPosition::VECCALC> ubBuf_;
+private:
 
     GlobalTensor<bfloat16_t> tokenXGm_, wDqGm_, wUqQrGm_, wUkGm_, wDkvKrGm_;
     GlobalTensor<bfloat16_t> gammaCqGm_, gammaCkvGm_, ropeSinGm_, ropeCosGm_;
     GlobalTensor<bfloat16_t> kvCacheGm_, krCacheGm_;
     GlobalTensor<int64_t> cacheIndexGm_;
-    GlobalTensor<int32_t> flagGm_;
+
+    GlobalTensor<float> partialGm_;
     GlobalTensor<bfloat16_t> queryGm_, queryRopeGm_, kvCacheOutGm_, krCacheOutGm_;
     GlobalTensor<bfloat16_t> wsMat1Gm_, wsNorm1Gm_, wsMat2Gm_, wsMat4Gm_;
 
@@ -906,7 +1250,7 @@ constexpr int32_t RCK = 32;                     // k rows per rescan chunk on th
 constexpr int32_t RMAX = 96;                    // rows per tile at most (bf16 image in UB)
 constexpr int32_t SUBW_MAX = 128;               // columns per sub-tile at most
 constexpr int32_t L0C_SLOT_BYTES = 64 * 1024;     // one tile result: 96 rows x 128 columns of fp32 at most
-constexpr int32_t L1_SLOT = 16 * 1024;          // bf16: 128 x 64 or 64 x 128
+constexpr int32_t L1_SLOT = 32 * 1024;          // bf16: up to 128 x 128
 constexpr int32_t CO_SLOTS = 2;                 // sub-tiles per super-tile at most (L0A / L0B are double-buffered)
 constexpr int32_t PANEL_Q = 1024;
 constexpr int32_t SB = 1024;                    // elements per band-test block
@@ -928,14 +1272,12 @@ constexpr uint16_t F_LOCAL = 8;                  // probe: mode-0 round trip of 
 constexpr uint16_t F_PEER = 5;                  // vector sub-block 0 <-> 1 (mode 1 only): my part of a task is done
 
 // UB layout (bytes)
-constexpr int32_t OFF_UNIT = 0;                 // 512 floats 2^(e - 150), indexed by sign bit and exponent field
 constexpr int32_t OFF_PW = 2 * 1024;            // index tables of the pairwise sums (7 KB)
 constexpr int32_t OFF_ROPE = 9 * 1024;          // RoPE interleave table
 constexpr int32_t OFF_ZERO = 9 * 1024 + 256;    // 64 zero uint16 (bit copy of the bf16 strips)
 constexpr int32_t OFF_RI = 10 * 1024;           // row index of the flat [NRMI][128] RmsNorm layout (4 KB)
 constexpr int32_t OFF_CI = 14 * 1024;           // column index of the same (4 KB)
-constexpr int32_t OFF_CACHEIDX = 18 * 1024;     // cache_index of all tokens (int64), T <= 1024
-constexpr int32_t OFF_BM = 26 * 1024;           // slot bitmaps of the row blocks ([11][BM_WORDS] uint32), 11 KB
+constexpr int32_t OFF_CACHEIDX = 18 * 1024;     // cache_index of one row block (<= 96 int64)
 constexpr int32_t OFF_LATER = 37 * 1024;        // union of the bitmaps behind a row block (1 KB)
 constexpr int32_t OFF_LAST = 38 * 1024;         // per-row flag (128 B); the second accumulator of LaterBitmaps at + 512
 constexpr int32_t OFF_IMG0 = 40 * 1024;         // bf16 images of two tiles: 96 x 128 each
@@ -962,8 +1304,12 @@ constexpr int32_t W_BF = 44 * 1024;             // bf16 strip [RMAX][32]
 constexpr int32_t W_MASK = 70 * 1024;           // band mask of a strip (RMAX * 32 / 8 = 384 bytes)
 constexpr int32_t W_SUM = 71 * 1024;             // chunk sums of a tile (RMAX floats)
 constexpr int32_t W_LANES = 60 * 1024;          // lane rows / columns (uint32), LANES_CAP each
-constexpr int32_t W_OFFA = 62 * 1024;           // gather offsets of the groups, 64 each
-constexpr int32_t W_OFFB = 63 * 1024;
+constexpr int32_t W_OFFA = 56 * 1024;           // gather offsets of the groups, 64 each
+constexpr int32_t W_OFFB = 62 * 1024;
+// FP32 replay owns two 4 KiB gather buffers, disjoint from the sums.
+// The BF16 path uses its own layout in this range.
+constexpr int32_t W_BATCH_A = 44 * 1024;
+constexpr int32_t W_BATCH_B = 48 * 1024;
 constexpr int32_t W_GA = 64 * 1024;             // gathered bf16 a / b of the groups (64 each)
 constexpr int32_t W_GB = 64 * 1024 + 512;
 constexpr int32_t W_FA = 65 * 1024;             // fp32 a / b of the groups
@@ -978,9 +1324,8 @@ constexpr int32_t W_B0 = 24 * 1024;             // [CK][128] bf16 B chunks (doub
 constexpr int32_t W_B1 = 40 * 1024;
 constexpr int32_t W_AB = 0;                     // fp32 path: bf16 A chunk [RMAX][RCK] (single buffer, 6 KB)
 constexpr int32_t W_BB = 6 * 1024;              // bf16 B chunk [RCK][128] (single buffer, 8 KB)
-constexpr int32_t W_AF0 = 14 * 1024;            // fp32 A chunks [RMAX][RCK] (double buffer, 12 KB each)
-constexpr int32_t W_AF1 = 26 * 1024;
-constexpr int32_t W_BF32 = 38 * 1024;            // fp32 B chunk [RCK][128] (single buffer, 16 KB)
+constexpr int32_t W_AF0 = 14 * 1024;            // fp32 A chunks [RMAX][RCK] (single buffer, 12 KB)
+constexpr int32_t W_BF32 = 26 * 1024;            // fp32 B chunk [RCK][128] (single buffer, 16 KB)
 // RmsNorm batches
 constexpr int32_t N_XB = 0;                     // [NRMI][128] bf16 rows, gamma [128], results [NRMI][128]
 constexpr int32_t N_GB = 2 * 1024;
@@ -1042,74 +1387,10 @@ __aicore__ inline int32_t PanelLen(int32_t k, int32_t kTotal)
     return rem;
 }
 
-// fl32(value / n) of a positive normal float, rounded to nearest even by integer arithmetic.
-__aicore__ inline float DivExact(float value, int32_t n)
-{
-    const uint32_t bits = BitsOf(value);
-    const int32_t exp = static_cast<int32_t>((bits >> 23) & 0xFF);
-    const uint64_t mant = static_cast<uint64_t>((bits & 0x7FFFFF) | (1u << 23));
-    const uint64_t q = (mant << 27) / static_cast<uint64_t>(n);
-    int32_t top = 51;
-    while (((q >> top) & 1) == 0) {
-        --top;
-    }
-    const int32_t shift = top - 23;
-    uint64_t m = q >> shift;
-    const uint64_t rem = q & ((1ull << shift) - 1);
-    const uint64_t half = 1ull << (shift - 1);
-    if (rem > half || (rem == half && (m & 1) != 0)) {
-        ++m;
-    }
-    int32_t e = exp + shift - 27;
-    if (m == (1ull << 24)) {
-        m >>= 1;
-        ++e;
-    }
-    return FloatOf((static_cast<uint32_t>(e) << 23) | static_cast<uint32_t>(m & 0x7FFFFF));
-}
+using NsMlaProlog::DivExact;
+using NsMlaProlog::SqrtExact;
 
-// fl32(sqrt(value)) of a positive normal float, rounded to nearest even.
-__aicore__ inline float SqrtExact(float value)
-{
-    const uint32_t bits = BitsOf(value);
-    const int32_t exp = static_cast<int32_t>((bits >> 23) & 0xFF);
-    const uint64_t mant = static_cast<uint64_t>((bits & 0x7FFFFF) | (1u << 23));
-    const int32_t e = exp - 150;
-    const int32_t k = e >> 1;
-    const uint64_t big = (e & 1) != 0 ? (mant << 1) : mant;
-    const uint64_t num = big << 38;
-    uint64_t lo = 1ull << 30;
-    uint64_t hi = 1ull << 32;
-    while (hi - lo > 1) {
-        const uint64_t mid = (lo + hi) >> 1;
-        if (mid * mid <= num) {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    const uint64_t root = lo;
-    const bool sticky = root * root < num;
-    int32_t top = 31;
-    while (((root >> top) & 1) == 0) {
-        --top;
-    }
-    const int32_t shift = top - 23;
-    uint64_t m = root >> shift;
-    const uint64_t rem = root & ((1ull << shift) - 1);
-    const uint64_t half = 1ull << (shift - 1);
-    if (rem > half || (rem == half && (((m & 1) != 0) || sticky))) {
-        ++m;
-    }
-    int32_t c = top - 19 + k;
-    if (m == (1ull << 24)) {
-        m >>= 1;
-        ++c;
-    }
-    return FloatOf((static_cast<uint32_t>(c + 127) << 23) | static_cast<uint32_t>(m & 0x7FFFFF));
-}
-
-class MlaPrologFx {
+class MlaPrologFx : private NsMlaProlog::MlaPrologKernel {
 public:
     __aicore__ inline MlaPrologFx() {}
 
@@ -1121,6 +1402,15 @@ public:
         GM_ADDR kv_cache_updated, GM_ADDR kr_cache_updated,
         GM_ADDR workspace, const MlaPrologTilingData* tiling)
     {
+        cubeFront_ = tiling->cubeFront != 0;
+        if ASCEND_IS_AIV {
+            if (cubeFront_) {
+                NsMlaProlog::MlaPrologKernel::Init(token_x, weight_dq, weight_uq_qr, weight_uk,
+                    weight_dkv_kr, rmsnorm_gamma_cq, rmsnorm_gamma_ckv, rope_sin, rope_cos,
+                    kv_cache, kr_cache, cache_index, query, query_rope, kv_cache_updated, kr_cache_updated,
+                    workspace, tiling);
+            }
+        }
         t_ = tiling->t;
         t8_ = (t_ + 7) & ~static_cast<int64_t>(7);
         he_ = tiling->he;
@@ -1202,6 +1492,7 @@ public:
 
         // the areas live in the outputs (fxInWs = 0: the judge charges every declared workspace MB) or, as the
         // fallback, all in the workspace (fxInWs = 1); every area sits inside one segment at its byte offset
+        expand_ = tiling->fxInWs == 0;
         GM_ADDR wsBase = workspace + tiling->sysWsBytes + tiling->fxOff;
         GM_ADDR seg[5] = {query, query_rope, kv_cache_updated, kr_cache_updated, wsBase};
         if (tiling->fxInWs != 0) {
@@ -1240,6 +1531,9 @@ public:
                 return;
             }
             pipe_.InitBuffer(qA1_, 2, L1_SLOT);
+            if (expand_ && d_ == 256) {
+                pipe_.InitBuffer(qHead_, 1, RMAX * 256 * 2);
+            }
             pipe_.InitBuffer(qB1_, CO_SLOTS, L1_SLOT);
             pipe_.InitBuffer(qA2_, 2, L1_SLOT);
             pipe_.InitBuffer(qB2_, CO_SLOTS, L1_SLOT);
@@ -1264,7 +1558,7 @@ public:
             if (aivStub_) {
                 return;
             }
-            pipe_.InitBuffer(ubBuf_, UB_BYTES);
+            pipe_.InitBuffer(ubBuf_, cubeFront_ ? NsMlaProlog::UB_BYTES : UB_BYTES);
             InitTables();
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
             ++pendVm_[0];
@@ -1274,13 +1568,6 @@ public:
             ++pendMi_[0];
             SetFlag<HardEvent::MTE3_V>(static_cast<event_t>(EVENT_ID3));
             ++pendMi_[1];
-            if (t_ > 0) {
-                LocalTensor<int64_t> ci = Ub()[OFF_CACHEIDX].ReinterpretCast<int64_t>();
-                DataCopyExtParams padP{1, static_cast<uint32_t>(t_ * sizeof(int64_t)), 0, 0, 0};
-                DataCopyPadExtParams<int64_t> padExt{false, 0, 0, 0};
-                DataCopyPad(ci, cacheIndexGm_, padP, padExt);
-                PipeBarrier<PIPE_ALL>();
-            }
         }
         // the strips this block's cube core produces in the whole launch: walk the cube stages in counting mode
         noWalk_ = tiling->noWalk != 0;                // probe: skip the counting walk
@@ -1290,7 +1577,9 @@ public:
             freeId_ = 4;
         }
         countOnly_ = true;
-        if (!noWalk_) {
+        if (cubeFront_) {
+            stripCount_ = core_ > 16 ? 0 : (core_ == 16 ? 1 : 2) * (64 / strip1_);
+        } else if (!noWalk_) {
             StageMat1Aic();
             StageMat4Aic();
             StageMat23Aic();
@@ -1316,6 +1605,32 @@ public:
 
     __aicore__ inline void Process()
     {
+        if (cubeFront_) {
+            // Pair consecutive output groups on the two sub-blocks. Each
+            // consumes its own tile and releases the other sub-block's strips.
+            for (int32_t g = core_ * 2; g < core_ * 2 + 2 && g < 33; ++g) {
+                const int32_t col = (g < 24 ? g : g - 24) * 64;
+                if ASCEND_IS_AIC {
+                    if (g % 2 != 0) continue;
+                    const int32_t width = g == 32 ? 64 : 128;
+                    if (g < 24) {
+                        CubeTile(tokenXGm_, 0, he_, wDqGm_, col, hcq_, t_, width, he_, strip1_);
+                    } else {
+                        CubeTile(tokenXGm_, 0, he_, wDkvKrGm_, col, hckv_ + dr_, t_, width, he_, strip1_);
+                    }
+                }
+                if ASCEND_IS_AIV {
+                    ConsumeTile(g < 24 ? 1 : 4, 0, t_, 64, strip1_, col, 0);
+                }
+            }
+            if ASCEND_IS_AIV {
+                DrainEvents();
+                SyncVectors();
+                NsMlaProlog::MlaPrologKernel::Process();
+            }
+            PipeBarrier<PIPE_ALL>();
+            return;
+        }
         if ASCEND_IS_AIC {
             ProcessAic();
         }
@@ -1334,12 +1649,12 @@ private:
     __aicore__ inline void CubeTile(
         const GlobalTensor<bfloat16_t>& aGm, int64_t aBase, int64_t lda,
         const GlobalTensor<bfloat16_t>& bGm, int64_t bBase, int64_t ldb,
-        int32_t mCur, int32_t wSub, int32_t kTotal, int32_t stripW)
+        int32_t mCur, int32_t wSub, int32_t kTotal, int32_t stripW, int64_t queryOffset = -1)
     {
         const int32_t mPad = (mCur + 15) & ~15;
         const int32_t m1 = mPad >> 4;
         const int32_t n1 = wSub >> 4;
-        const int32_t kTile = (mPad <= 64 && wSub <= 64) ? 128 : 64;   // mPad * kTile and kTile * wSub fit a slot
+        const int32_t kTile = cubeFront_ && wSub > 64 ? 64 : 128;   // mPad * kTile and kTile * wSub fit a slot
 
         LocalTensor<float> l0c = qCO1_.AllocTensor<float>();
         for (int32_t k0 = 0; k0 < kTotal; k0 += kTile) {
@@ -1347,18 +1662,21 @@ private:
             const int32_t k1 = kCur >> 4;
 
             // GM -> L1 (Nd2Nz)
-            LocalTensor<bfloat16_t> l1a = qA1_.AllocTensor<bfloat16_t>();
-            Nd2NzParams pA;
-            pA.ndNum = 1;
-            pA.nValue = static_cast<uint16_t>(mCur);
-            pA.dValue = static_cast<uint16_t>(kCur);
-            pA.srcNdMatrixStride = 0;
-            pA.srcDValue = static_cast<uint16_t>(lda);
-            pA.dstNzC0Stride = static_cast<uint16_t>(mPad);
-            pA.dstNzNStride = 1;
-            pA.dstNzMatrixStride = 0;
-            DataCopy(l1a, aGm[aBase + k0], pA);
-            qA1_.EnQue(l1a);
+            const bool cached = expand_ && queryOffset >= 0 && d_ == 256;
+            if (!cached) {
+                LocalTensor<bfloat16_t> l1a = qA1_.AllocTensor<bfloat16_t>();
+                Nd2NzParams pA;
+                pA.ndNum = 1;
+                pA.nValue = static_cast<uint16_t>(mCur);
+                pA.dValue = static_cast<uint16_t>(kCur);
+                pA.srcNdMatrixStride = 0;
+                pA.srcDValue = static_cast<uint16_t>(lda);
+                pA.dstNzC0Stride = static_cast<uint16_t>(mPad);
+                pA.dstNzNStride = 1;
+                pA.dstNzMatrixStride = 0;
+                DataCopy(l1a, aGm[aBase + k0], pA);
+                qA1_.EnQue(l1a);
+            }
 
             LocalTensor<bfloat16_t> l1b = qB1_.AllocTensor<bfloat16_t>();
             Nd2NzParams pB;
@@ -1374,7 +1692,7 @@ private:
             qB1_.EnQue(l1b);
 
             // L1 -> L0A (zZ: [m1, k1, 16(M), 16(K)])
-            LocalTensor<bfloat16_t> l1aR = qA1_.DeQue<bfloat16_t>();
+            LocalTensor<bfloat16_t> l1aR = cached ? cachedHead_[k0 * mPad] : qA1_.DeQue<bfloat16_t>();
             LocalTensor<bfloat16_t> l0a = qA2_.AllocTensor<bfloat16_t>();
             LoadData2DParams lpA;
             lpA.startIndex = 0;
@@ -1387,7 +1705,7 @@ private:
                 LoadData(l0a[mi * k1 * FRAC], l1aR[mi * FRAC], lpA);
             }
             qA2_.EnQue(l0a);
-            qA1_.FreeTensor(l1aR);
+            if (!cached) { qA1_.FreeTensor(l1aR); }
 
             // L1 -> L0B (nZ: [k1, n1, 16(N), 16(K)])
             LocalTensor<bfloat16_t> l1bR = qB1_.DeQue<bfloat16_t>();
@@ -1424,6 +1742,20 @@ private:
 
         qCO1_.EnQue(l0c);
         LocalTensor<float> l0cR = qCO1_.DeQue<float>();
+
+        if (queryOffset >= 0) {
+            // Mat3 has no downstream normalization. Convert once in FIX
+            // and write the final strided query tile without a ring trip.
+            FixpipeParamsV220 fp;
+            fp.nSize = static_cast<uint16_t>(wSub);
+            fp.mSize = static_cast<uint16_t>(mCur);
+            fp.srcStride = static_cast<uint32_t>(mPad);
+            fp.dstStride = static_cast<uint32_t>(nHeads_ * hckv_);
+            fp.quantPre = QuantMode_t::F322BF16;
+            Fixpipe<bfloat16_t, float, CFG_ROW_MAJOR>(queryGm_[queryOffset], l0cR, fp);
+            qCO1_.FreeTensor(l0cR);
+            return;
+        }
 
         const int32_t nStrips = wSub / stripW;
         for (int32_t nOff = 0; nOff < wSub; nOff += stripW) {
@@ -1626,6 +1958,11 @@ private:
     __aicore__ inline void Mat4Block(int32_t cb, int32_t& start, int32_t& end) const
     {
         const int32_t cols = static_cast<int32_t>(hckv_ + dr_);
+        if (c4Blocks_ == 5) {
+            start = cb * 128;
+            end = cb == 4 ? cols : start + 128;
+            return;
+        }
         start = (cb * cols / c4Blocks_) & ~127;
         end = (cb + 1 == c4Blocks_) ? cols : (((cb + 1) * cols / c4Blocks_) & ~127);
     }
@@ -1722,18 +2059,53 @@ private:
                               ns, w, static_cast<int32_t>(hcq_), strip2_);
                 c += ns * w;
             }
+            if (expand_) {
+                continue;
+            }
             // the vector cores store S2 from these strips before mat3 reads it
             if (!countOnly_) {
                 Trace(0xA800, static_cast<uint32_t>(task));
                 CrossCoreWaitFlag(F_S2);
             }
-            for (int32_t c = 0; c < static_cast<int32_t>(hckv_);) {
-                int32_t ns = static_cast<int32_t>(hckv_) - c >= 128 ? (static_cast<int32_t>(hckv_) - c) / 128 : 1;
-                ns = ns < nSub3_ ? ns : nSub3_;
-                CubeSuperTile(s2Gm_, row0 * cols2_ + static_cast<int64_t>(h) * cols, cols2_, wUkGm_,
-                              static_cast<int64_t>(h) * d_ * hckv_ + c, hckv_, mCur, ns, 128, static_cast<int32_t>(d_),
-                              strip3_);
-                c += ns * 128;
+            if (!countOnly_) {
+                for (int32_t c = 0; c < static_cast<int32_t>(hckv_); c += 128) {
+                    CubeTile(s2Gm_, row0 * cols2_ + static_cast<int64_t>(h) * cols, cols2_, wUkGm_,
+                             static_cast<int64_t>(h) * d_ * hckv_ + c, hckv_, mCur, 128,
+                             static_cast<int32_t>(d_), strip3_, (row0 * nHeads_ + h) * hckv_ + c);
+                }
+            }
+        }
+        if (expand_ && !countOnly_) {
+            CrossCoreWaitFlag(F_S2);
+            // The first 128 columns contain the input. Write that tile last,
+            // after the other three tiles have finished reading the same head.
+            const int64_t pitch = nHeads_ * hckv_;
+            for (int32_t task = core_; task < tasks; task += P_) {
+                const int32_t h = task % nHeads_;
+                const int64_t row0 = static_cast<int64_t>(task / nHeads_) * rowsPer_;
+                const int32_t mCur = RowCount(row0);
+                const int64_t base = row0 * pitch + h * hckv_;
+                // The full 256-column input must survive all four FIX stores.
+                if (d_ == 256) {
+                    LocalTensor<bfloat16_t> head = qHead_.AllocTensor<bfloat16_t>();
+                    Nd2NzParams copy{};
+                    copy.ndNum = 1;
+                    copy.nValue = static_cast<uint16_t>(mCur);
+                    copy.dValue = 256;
+                    copy.srcDValue = static_cast<uint16_t>(pitch);
+                    copy.dstNzC0Stride = static_cast<uint16_t>((mCur + 15) & ~15);
+                    copy.dstNzNStride = 1;
+                    DataCopy(head, queryGm_[base], copy);
+                    qHead_.EnQue(head);
+                    cachedHead_ = qHead_.DeQue<bfloat16_t>();
+                }
+                for (int32_t c = 384; c >= 0; c -= 128) {
+                    CubeTile(queryGm_, base, pitch, wUkGm_, h * d_ * hckv_ + c, hckv_,
+                             mCur, 128, static_cast<int32_t>(d_), strip3_, base + c);
+                }
+                if (d_ == 256) {
+                    qHead_.FreeTensor(cachedHead_);
+                }
             }
         }
         if (countOnly_ && noInitBar_) {
@@ -1905,15 +2277,6 @@ private:
         LocalTensor<int32_t> e1 = Wi(W_T1);
         LocalTensor<int32_t> e2 = Wi(W_T2);
         LocalTensor<uint16_t> cst16 = Wi(W_CST).ReinterpretCast<uint16_t>();
-        // unit[s * 256 + e] = 2^(e - 150): the float with exponent field e, scaled by 2^-23
-        Duplicate(cst16, static_cast<uint16_t>(0xFF), 1024);
-        CreateVecIndex(e0, 0, 512);
-        PipeBarrier<PIPE_V>();
-        And(e1.ReinterpretCast<uint16_t>(), e0.ReinterpretCast<uint16_t>(), cst16, 1024);
-        PipeBarrier<PIPE_V>();
-        ShiftLeft(e2, e1, static_cast<int32_t>(23), 512);
-        PipeBarrier<PIPE_V>();
-        Muls(Ub()[OFF_UNIT].ReinterpretCast<float>(), e2.ReinterpretCast<float>(), 1.1920928955078125e-7f, 512);
         // idxA[r * 4 + j] = (r * 8 + 2j) * 4 = (e >> 2) * 32 + (e & 3) * 8, e = r * 4 + j, r < 128
         CreateVecIndex(e0, 0, 512);
         ShiftRight(e1, e0, static_cast<int32_t>(2), 512);
@@ -2001,16 +2364,13 @@ private:
     __aicore__ inline void BandTest(int32_t n, int32_t np, bool slope, const LocalTensor<uint8_t>& mask)
     {
         LocalTensor<float> piece = Wf(W_PIECE);
-        LocalTensor<uint32_t> t0 = Wu(W_T0);
-        LocalTensor<uint32_t> t1 = Wu(W_T1);
-        LocalTensor<uint32_t> t2 = Wu(W_T2);
-        LocalTensor<uint32_t> t3 = Wu(W_T3);
+        LocalTensor<uint32_t> high = Wu(W_T1);
+        LocalTensor<uint32_t> base = Wu(W_T2);
         LocalTensor<float> t0f = Wf(W_T0);
         LocalTensor<float> t1f = Wf(W_T1);
         LocalTensor<float> t2f = Wf(W_T2);
         LocalTensor<float> t3f = Wf(W_T3);
         LocalTensor<float> t4 = Wf(W_T4);
-        LocalTensor<float> unit = Ub()[OFF_UNIT].ReinterpretCast<float>();
         if (np != n) {
             Duplicate(piece[n], 2.0f, np - n);     // far from every boundary
             PipeBarrier<PIPE_V>();
@@ -2022,38 +2382,37 @@ private:
         for (int32_t b = 0; b < np; b += SB) {
             const int32_t cnt = (np - b >= SB) ? SB : (np - b);
             LocalTensor<uint32_t> bits = piece[b].ReinterpretCast<uint32_t>();
-            ShiftRight(t1, bits, static_cast<uint32_t>(23), cnt);       // sign bit + exponent field
-            Abs(t4, piece[b], cnt);                                     // |v|
+            // The midpoint has the same upper 16 bits as the FP32 value
+            // and lower bits 0x8000. Subtract before taking the magnitude.
+            ShiftRight(high, bits, static_cast<uint32_t>(16), cnt);
+            Abs(t4, piece[b], cnt);
             PipeBarrier<PIPE_V>();
-            ShiftLeft(t2, bits, static_cast<uint32_t>(16), cnt);
-            ShiftLeft(t3, t1, static_cast<uint32_t>(2), cnt);           // byte offset into the unit table
+            ShiftLeft(base, high, static_cast<uint32_t>(16), cnt);
+            Muls(t3f, t4, slope ? bandSlope_ : 6.0e-6f, cnt);
             PipeBarrier<PIPE_V>();
-            ShiftRight(t0, t2, static_cast<uint32_t>(16), cnt);         // the low 16 bits, zero extended
-            Gather(t1f, unit, t3, 0, cnt);                              // 2^(e - 150)
-            PipeBarrier<PIPE_V>();
-            Cast(t2f, t0.ReinterpretCast<int32_t>(), RoundMode::CAST_NONE, cnt);
-            PipeBarrier<PIPE_V>();
-            Adds(t2f, t2f, -32768.0f, cnt);                             // low - 0x8000, exact in fp32
-            PipeBarrier<PIPE_V>();
-            Abs(t2f, t2f, cnt);                                         // |low - 0x8000|
-            PipeBarrier<PIPE_V>();
-            Mul(t0f, t2f, t1f, cnt);                                    // distance to the rounding boundary
-            PipeBarrier<PIPE_V>();
+            Adds(t1f.ReinterpretCast<int32_t>(), base.ReinterpretCast<int32_t>(), 32768, cnt);
             if (slope) {
-                // width = clamp(B0 + slope * (|v| - v0), B0, Bmax)
-                Muls(t3f, t4, bandSlope_, cnt);
-                PipeBarrier<PIPE_V>();
-                Adds(t2f, t3f, bandB0_ - bandSlope_ * bandV0_, cnt);
                 Duplicate(Wf(W_BND0), bandB0_, cnt);
                 Duplicate(Wf(W_BND1), bandBmax_, cnt);
-                PipeBarrier<PIPE_V>();
+            }
+            PipeBarrier<PIPE_V>();
+            Sub(t0f, piece[b], t1f, cnt);
+            if (slope) {
+                Adds(t2f, t3f, bandB0_ - bandSlope_ * bandV0_, cnt);
+            } else {
+                Min(t3f, t3f, Wf(W_BND0), cnt);
+            }
+            PipeBarrier<PIPE_V>();
+            Abs(t0f, t0f, cnt);
+            if (slope) {
                 Max(t4, t2f, Wf(W_BND0), cnt);
                 PipeBarrier<PIPE_V>();
                 Min(t4, t4, Wf(W_BND1), cnt);
                 PipeBarrier<PIPE_V>();
                 Compare(mask[b / 8], t0f, t4, CMPMODE::LT, cnt);
             } else {
-                Compare(mask[b / 8], t0f, Wf(W_BND0), CMPMODE::LT, cnt);
+                PipeBarrier<PIPE_V>();
+                Compare(mask[b / 8], t0f, t3f, CMPMODE::LT, cnt);
             }
         }
         PipeBarrier<PIPE_V>();
@@ -2127,7 +2486,7 @@ private:
         pb.srcStride = static_cast<uint16_t>((ldb - w) * 2 / 32);
         pb.dstStride = 0;
 
-        int32_t panelEnd = PanelLen(0, kTotal);
+        int32_t panelEnd = NsMlaPrologFx::PanelLen(0, kTotal);
         --pendVm_[0];
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
         DataCopy(aBf0, aGm[aBase], pa);
@@ -2152,7 +2511,7 @@ private:
                 for (int32_t kk = 0; kk < kCur; ++kk) {          // a panel ends inside the chunk
                     if (k0 + kk == panelEnd) {
                         ReplayFold<G>();
-                        panelEnd = k0 + kk + PanelLen(k0 + kk, kTotal);
+                        panelEnd = k0 + kk + NsMlaPrologFx::PanelLen(k0 + kk, kTotal);
                     }
                     ReplayStep<G, RB>(aBf, bBf, kk, w);
                 }
@@ -2162,7 +2521,7 @@ private:
                 }
                 if (k0 + kCur == panelEnd && k0 + kCur < kTotal) {   // the panel ends with the chunk
                     ReplayFold<G>();
-                    panelEnd = k0 + kCur + PanelLen(k0 + kCur, kTotal);
+                    panelEnd = k0 + kCur + NsMlaPrologFx::PanelLen(k0 + kCur, kTotal);
                 }
             }
             SetFlag<HardEvent::V_MTE2>(static_cast<event_t>(EVENT_ID0 + buf));
@@ -2196,20 +2555,28 @@ private:
             Gather(Wf(W_FB)[g * 64], bF, Wu(W_OFFB + g * 256), static_cast<uint32_t>(kk * w * 4), 64);
         }
         PipeBarrier<PIPE_V>();
-        Mul(Wf(W_PROD), Wf(W_FA), Wf(W_FB), G * 64);
-        PipeBarrier<PIPE_V>();
-        Add(Wf(W_S), Wf(W_S), Wf(W_PROD), G * 64);
+        MulAddDst(Wf(W_S), Wf(W_FA), Wf(W_FB), G * 64);
         PipeBarrier<PIPE_V>();
     }
 
     // the chunks of one pass: RCK = 32 k values per chunk.  The bf16 A / B chunks land in single buffers (the load of
-    // chunk c + 2 waits for the casts of chunk c + 1) and are cast once; the fp32 A chunks are double buffered, the fp32
-    // B chunk is single (the cast of chunk c + 1 follows the steps of chunk c in the vector pipe).
-    template <int32_t G>
+    // chunk c + 2 waits for the casts of chunk c + 1) and are cast once; the fp32 A chunk and the fp32
+    // B chunk are single buffered (the cast of chunk c + 1 follows the steps of chunk c in the vector pipe).
+    template <int32_t G, int32_t lanes = G * 64>
     __aicore__ inline void ReplayChunksF(const GlobalTensor<bfloat16_t>& aGm, int64_t aBase,
                                          const GlobalTensor<bfloat16_t>& bGm, int64_t bBase, int64_t lda, int64_t ldb,
                                          int32_t mCur, int32_t w, int32_t kTotal)
     {
+        // Sparse corrections need only a fraction of a full group. Pack a
+        // complete 32-step chunk whenever it fits within 1024 gather offsets.
+        constexpr int32_t steps = lanes <= 32 ? 32 : (G == 1 ? 16 : (G == 2 ? 8 : 4));
+        for (int32_t j = 1; j < steps; j *= 2) {
+            Adds(Wu(W_OFFA + j * lanes * 4).ReinterpretCast<int32_t>(),
+                 Wu(W_OFFA).ReinterpretCast<int32_t>(), j * 4, j * lanes);
+            Adds(Wu(W_OFFB + j * lanes * 4).ReinterpretCast<int32_t>(),
+                 Wu(W_OFFB).ReinterpretCast<int32_t>(), j * w * 4, j * lanes);
+            PipeBarrier<PIPE_V>();
+        }
         const int32_t nChunks = (kTotal + RCK - 1) / RCK;
         LocalTensor<bfloat16_t> ab = Ub()[OFF_WORK + W_AB].ReinterpretCast<bfloat16_t>();
         LocalTensor<bfloat16_t> bb = Ub()[OFF_WORK + W_BB].ReinterpretCast<bfloat16_t>();
@@ -2225,7 +2592,7 @@ private:
         pb.srcStride = static_cast<uint16_t>((ldb - w) * 2 / 32);
         pb.dstStride = 0;
 
-        int32_t panelEnd = PanelLen(0, kTotal);
+        int32_t panelEnd = NsMlaPrologFx::PanelLen(0, kTotal);
         --pendVm_[0];                           // the strip's "vector pipe is done" flag (or the one raised at Init)
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
         DataCopy(ab, aGm[aBase], pa);
@@ -2234,7 +2601,7 @@ private:
         for (int32_t c = 0; c < nChunks; ++c) {
             const int32_t kCur = (c + 1 == nChunks) ? kTotal - c * RCK : RCK;
             const int32_t k0 = c * RCK;
-            LocalTensor<float> af = (c & 1) == 0 ? Wf(W_AF0) : Wf(W_AF1);
+            LocalTensor<float> af = Wf(W_AF0);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
             Cast(af, ab, RoundMode::CAST_NONE, mCur * RCK);
             Cast(bf, bb, RoundMode::CAST_NONE, RCK * w);
@@ -2246,21 +2613,22 @@ private:
                 DataCopy(bb, bGm[bBase + static_cast<int64_t>(c + 1) * RCK * ldb], pb);
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
             }
-            if (panelEnd > k0 && panelEnd < k0 + kCur) {
-                for (int32_t kk = 0; kk < kCur; ++kk) {          // a panel ends inside the chunk
-                    if (k0 + kk == panelEnd) {
-                        ReplayFold<G>();
-                        panelEnd = k0 + kk + PanelLen(k0 + kk, kTotal);
+            // All supported K dimensions and OpenBLAS panels divide into
+            // 32-element chunks, so the folded sum never splits a gather.
+            {
+                for (int32_t kk = 0; kk < kCur; kk += steps) {
+                    Gather(Wf(W_BATCH_A), af, Wu(W_OFFA), static_cast<uint32_t>(kk * 4), steps * lanes);
+                    Gather(Wf(W_BATCH_B), bf, Wu(W_OFFB), static_cast<uint32_t>(kk * w * 4), steps * lanes);
+                    PipeBarrier<PIPE_V>();
+                    #pragma unroll
+                    for (int32_t j = 0; j < steps; ++j) {
+                        MulAddDst(Wf(W_S), Wf(W_BATCH_A)[j * lanes], Wf(W_BATCH_B)[j * lanes], lanes);
+                        PipeBarrier<PIPE_V>();
                     }
-                    ReplayStepF<G>(af, bf, kk, w);
-                }
-            } else {
-                for (int32_t kk = 0; kk < kCur; ++kk) {
-                    ReplayStepF<G>(af, bf, kk, w);
                 }
                 if (k0 + kCur == panelEnd && k0 + kCur < kTotal) {   // the panel ends with the chunk
                     ReplayFold<G>();
-                    panelEnd = k0 + kCur + PanelLen(k0 + kCur, kTotal);
+                    panelEnd = k0 + kCur + NsMlaPrologFx::PanelLen(k0 + kCur, kTotal);
                 }
             }
         }
@@ -2296,7 +2664,11 @@ private:
         PipeBarrier<PIPE_V>();
 
         if (useF32_) {
-            if (nGroups == 1) {
+            if (laneN_ <= 16) {
+                ReplayChunksF<1, 16>(aGm, aBase, bGm, bBase, lda, ldb, mCur, w, kTotal);
+            } else if (laneN_ <= 32) {
+                ReplayChunksF<1, 32>(aGm, aBase, bGm, bBase, lda, ldb, mCur, w, kTotal);
+            } else if (nGroups == 1) {
                 ReplayChunksF<1>(aGm, aBase, bGm, bBase, lda, ldb, mCur, w, kTotal);
             } else if (nGroups == 2) {
                 ReplayChunksF<2>(aGm, aBase, bGm, bBase, lda, ldb, mCur, w, kTotal);
@@ -2440,6 +2812,7 @@ private:
         LocalTensor<bfloat16_t> img = imgU.ReinterpretCast<bfloat16_t>();
         LocalTensor<uint16_t> img16 = imgU.ReinterpretCast<uint16_t>();
         const event_t evImg = static_cast<event_t>(EVENT_ID2 + imgSel);
+        const bool correct = kind == 1 || kind == 2;
         const bool slope = (kind == 1 || kind == 4) && bandSlope_ > 0.0f;
         bandFlat_ = kind == 2 ? band2_ : band3_;
         laneN_ = 0;
@@ -2490,7 +2863,7 @@ private:
             }
             Trace(0xAB00, 0x02);                    // probe: strip copied and released
             LocalTensor<uint8_t> mask = Ub()[OFF_WORK + W_MASK];
-            if (fixMode_ == 0) {
+            if (correct && fixMode_ == 0) {
                 BandTest(n, np, slope, mask);
                 PipeBarrier<PIPE_ALL>();          // the lane scan reads the mask from the scalar unit
             }
@@ -2512,7 +2885,7 @@ private:
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
             ++pendVm_[0];
             Trace(0xAB00, 0x03);                    // probe: band test and image done
-            if (fixMode_ != 2) {
+            if (correct && fixMode_ != 2) {
                 for (int32_t idx = 0; idx < n;) {
                     idx = CollectLanes(mask, idx, mCur, stripW, nOff, fixMode_ == 1);
                     if (laneN_ >= LANES_CAP) {
@@ -2527,6 +2900,13 @@ private:
         }
         if (laneN_ > 0) {
             Rescan(kind, row0, mCur, w, colBase, head, img16);
+        }
+        if (cubeFront_) {
+            // The last consumer on this AIV can reuse the replay scratch.
+            PipeBarrier<PIPE_ALL>();
+            Or(Ub()[146 * 1024].ReinterpretCast<uint16_t>(), img16, img16, mCur * 64);
+            PipeBarrier<PIPE_ALL>();
+            return;
         }
         // the chunk sums of a tile that is a whole RmsNorm chunk
         if ((kind == 1 && w == 96) || (kind == 4 && w == 128)) {
@@ -2623,10 +3003,16 @@ private:
             for (int32_t task = aicOfAiv_; task < nR_; task += P_) {
                 const int64_t row0 = static_cast<int64_t>(task) * rowsPer_;
                 const int32_t mCur = RowCount(row0);
+                // Complete the preceding bitmap store before reusing its UB buffer.
+                PipeBarrier<PIPE_ALL>();
+                if (mCur <= 0) {
+                    continue;
+                }
+                LoadCacheIndices(row0, mCur);
                 LocalTensor<uint32_t> bm = Ub()[OFF_LATER].ReinterpretCast<uint32_t>();
                 Duplicate(bm, 0u, BM_WORDS);
                 PipeBarrier<PIPE_ALL>();              // BuildBitmap reads and writes the bytes from the scalar unit
-                BuildBitmap(row0, mCur, bm);
+                BuildBitmap(mCur, bm);
                 PipeBarrier<PIPE_ALL>();
                 DataCopy(bmGm_[static_cast<int64_t>(task) * BM_WORDS], bm, BM_WORDS);
             }
@@ -2664,13 +3050,22 @@ private:
         }
     }
 
+    __aicore__ inline void LoadCacheIndices(int64_t first, int32_t rows)
+    {
+        LocalTensor<int64_t> ci = Ub()[OFF_CACHEIDX].ReinterpretCast<int64_t>();
+        DataCopyExtParams params{1, static_cast<uint32_t>(rows * sizeof(int64_t)), 0, 0, 0};
+        DataCopyPadExtParams<int64_t> pad{false, 0, 0, 0};
+        DataCopyPad(ci, cacheIndexGm_[first], params, pad);
+        PipeBarrier<PIPE_ALL>();
+    }
+
     // the slots written by the tokens [first, first + mCur)
-    __aicore__ inline void BuildBitmap(int64_t first, int32_t mCur, const LocalTensor<uint32_t>& bm)
+    __aicore__ inline void BuildBitmap(int32_t mCur, const LocalTensor<uint32_t>& bm)
     {
         LocalTensor<uint8_t> bytes = bm.ReinterpretCast<uint8_t>();
         LocalTensor<int64_t> ci = Ub()[OFF_CACHEIDX].ReinterpretCast<int64_t>();
         for (int32_t r = 0; r < mCur; ++r) {
-            const int64_t s = ci.GetValue(first + r);
+            const int64_t s = ci.GetValue(r);
             if (s >= 0 && s < BM_WORDS * 32) {
                 const int32_t byte = static_cast<int32_t>(s >> 3);
                 bytes.SetValue(byte, static_cast<uint8_t>(bytes.GetValue(byte) | (1u << (s & 7))));
@@ -2705,50 +3100,7 @@ private:
         Gather(gF, gF, TableU(OFF_CI), 0, n);         // gamma of every column
         Gather(vecS, rmsRows, TableU(OFF_RI), 0, n);  // rms of every row
         PipeBarrier<PIPE_V>();
-        Div(q0, xF, vecS, n);                         // approximate quotient
-        PipeBarrier<PIPE_V>();
-        Mul(qHi, q0, vecSplit, n);                    // Dekker split of q0 into 12-bit halves
-        PipeBarrier<PIPE_V>();
-        Sub(qLo, qHi, q0, n);
-        PipeBarrier<PIPE_V>();
-        Sub(qHi, qHi, qLo, n);
-        PipeBarrier<PIPE_V>();
-        Sub(qLo, q0, qHi, n);
-        PipeBarrier<PIPE_V>();
-        Mul(dHi, vecS, vecSplit, n);                  // the same split of rms
-        PipeBarrier<PIPE_V>();
-        Sub(dLo, dHi, vecS, n);
-        PipeBarrier<PIPE_V>();
-        Sub(dHi, dHi, dLo, n);
-        PipeBarrier<PIPE_V>();
-        Sub(dLo, vecS, dHi, n);
-        PipeBarrier<PIPE_V>();
-        Mul(prod, q0, vecS, n);                       // fl(q0 * rms)
-        PipeBarrier<PIPE_V>();
-        Mul(t, qHi, dHi, n);                          // exact partial products
-        PipeBarrier<PIPE_V>();
-        Sub(t, t, prod, n);
-        PipeBarrier<PIPE_V>();
-        Mul(u, qHi, dLo, n);
-        PipeBarrier<PIPE_V>();
-        Add(t, t, u, n);
-        PipeBarrier<PIPE_V>();
-        Mul(u, qLo, dHi, n);
-        PipeBarrier<PIPE_V>();
-        Add(t, t, u, n);
-        PipeBarrier<PIPE_V>();
-        Mul(u, qLo, dLo, n);
-        PipeBarrier<PIPE_V>();
-        Add(t, t, u, n);                              // t = q0 * rms - prod
-        PipeBarrier<PIPE_V>();
-        Sub(u, xF, prod, n);                          // exact: prod is within an ulp of x
-        PipeBarrier<PIPE_V>();
-        Sub(u, u, t, n);                              // r = x - q0 * rms
-        PipeBarrier<PIPE_V>();
-        Div(corr, u, vecS, n);
-        PipeBarrier<PIPE_V>();
-        Add(out, q0, corr, n);                        // correctly rounded quotient
-        PipeBarrier<PIPE_V>();
+        NsMlaProlog::DivideRms(xF, vecS, vecSplit, q0, qHi, qLo, dHi, dLo, prod, t, u, corr, out, n);
         Mul(out, out, gF, n);
         PipeBarrier<PIPE_V>();
         Cast(oB, out, RoundMode::CAST_RINT, n);
@@ -2862,7 +3214,11 @@ private:
     // union of the slot bitmaps of the row blocks [first, nR) -> OFF_LATER
     __aicore__ inline void LaterBitmaps(int32_t first)
     {
-        LocalTensor<uint32_t> all = Ub()[OFF_BM].ReinterpretCast<uint32_t>();
+        // Called only between mat4 and mat23 or after mat23. Both 24 KiB tile
+        // images are idle here. At T=4096 we need ceil(4096/96) = 43 KiB.
+        static_assert(OFF_WORK - OFF_IMG0 >= 43 * BM_WORDS * sizeof(uint32_t), "bitmap capacity");
+        PipeBarrier<PIPE_ALL>();
+        LocalTensor<uint32_t> all = Ub()[OFF_IMG0].ReinterpretCast<uint32_t>();
         LocalTensor<uint16_t> accA = Ub()[OFF_LATER].ReinterpretCast<uint16_t>();
         LocalTensor<uint16_t> accB = Ub()[OFF_LAST + 512].ReinterpretCast<uint16_t>();
         const int32_t nb = nR_ - first;
@@ -2911,10 +3267,11 @@ private:
         int32_t be = 0;
         Mat4Block(cb, bs, be);
         // the last token of every slot writes it: a token is not the last one if a later token uses its slot
+        LoadCacheIndices(row0, mCur);
         LaterBitmaps(rb + 1);
         LocalTensor<uint8_t> laterBytes = later.ReinterpretCast<uint8_t>();
         for (int32_t r = mCur - 1; r >= 0; --r) {
-            const int64_t s = ci.GetValue(row0 + r);
+            const int64_t s = ci.GetValue(r);
             bool free = true;
             if (s >= 0 && s < BM_WORDS * 32) {
                 const int32_t byte = static_cast<int32_t>(s >> 3);
@@ -2945,7 +3302,7 @@ private:
                     if (last.GetValue(r + i) == 0) {
                         continue;
                     }
-                    const int64_t slot = ci.GetValue(row0 + r + i);
+                    const int64_t slot = ci.GetValue(r + i);
                     DataCopy(kvCacheOutGm_[slot * hckv_ + c], oB[i * 128], 128);
                 }
                 SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
@@ -2963,7 +3320,7 @@ private:
                 if (last.GetValue(r) == 0) {
                     continue;
                 }
-                const int64_t slot = ci.GetValue(row0 + r);
+                const int64_t slot = ci.GetValue(r);
                 RopeRow(s4Gm_, (row0 + r) * (hckv_ + dr_) + hckv_, row0 + r, krCacheOutGm_, slot * dr_);
             }
         }
@@ -3007,6 +3364,11 @@ private:
                 }
                 c += ns * w;
             }
+            if (expand_) {
+                // The whole projection is synchronized below. Both sub-blocks
+                // can advance without a task-local handshake.
+                continue;
+            }
             // both sub-blocks have stored their part of S2 before the cube core reads it (the cube core waits for
             // both F_S2); the barrier between the sub-blocks is a probe switch
             if (noPeer_ == 0) {
@@ -3020,20 +3382,18 @@ private:
             if (!balanced_ || subId_ == 0) { // the peer barrier above: both parts of S2 are stored
                 SignalCross(0x2, F_S2);
             }
-            for (int32_t c = 0; c < static_cast<int32_t>(hckv_);) {
-                int32_t ns = static_cast<int32_t>(hckv_) - c >= 128 ? (static_cast<int32_t>(hckv_) - c) / 128 : 1;
-                ns = ns < nSub3_ ? ns : nSub3_;
-                for (int32_t s = 0; s < ns; ++s) {
-                    ConsumeTile(3, row0, mCur, 128, strip3_, c + s * 128, h);
-                }
-                c += ns * 128;
-            }
             const int32_t half = (mCur + 1) >> 1;
             const int32_t rBeg = subId_ == 0 ? 0 : half;
             const int32_t rEnd = subId_ == 0 ? half : mCur;
             for (int32_t r = rBeg; r < rEnd; ++r) {
                 RopeRow(s2Gm_, (row0 + r) * cols2_ + static_cast<int64_t>(h) * cols + d_, row0 + r, queryRopeGm_,
                         ((row0 + r) * nHeads_ + h) * dr_);
+            }
+        }
+        if (expand_) {
+            SyncVectors();
+            for (int64_t i = aivIdx_; i < t_ * nHeads_; i += aivNum_) {
+                RopeRow(s2Gm_, i * cols + d_, i / nHeads_, queryRopeGm_, i * dr_);
             }
         }
     }
@@ -3140,82 +3500,19 @@ private:
     __aicore__ inline void SetRing(int32_t core)
     {
         const int64_t block = static_cast<int64_t>(ringDepth_) * ringStride_;
+        if (cubeFront_ && core > 16) return;
         GM_ADDR base = core < ringSplit_ ? (ringA_ + static_cast<int64_t>(core) * block)
                                           : (ringB_ + static_cast<int64_t>(core - ringSplit_) * block);
         ringF_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(base));
         ringBf_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(base));
     }
 
-    __aicore__ inline void BarrierSw(int32_t value, bool first)
+    // Flag 6 is separate from ring traffic and the peer rendezvous.
+    __aicore__ inline void SyncVectors()
     {
-        LocalTensor<int32_t> slots = Ub()[OFF_FLAGS].ReinterpretCast<int32_t>();
-        LocalTensor<int32_t> own = slots[aivNum_ * FLAG_STRIDE];
-        if (first) {
-            WriteFlag(own, 0);
-            bool done = false;
-            while (!done) {
-                ReadFlags(slots);
-                bool allClear = true;
-                bool othersClearOrWaiting = true;
-                for (int32_t c = 0; c < aivNum_; ++c) {
-                    const int32_t v = slots.GetValue(c * FLAG_STRIDE);
-                    if (v != 0) {
-                        allClear = false;
-                        if (v != value) {
-                            othersClearOrWaiting = false;
-                        }
-                    }
-                }
-                done = allClear || (othersClearOrWaiting && slots.GetValue(aivIdx_ * FLAG_STRIDE) == 0);
-                DoneReading(slots);
-            }
-        }
-        WriteFlag(own, value);
-        bool done = false;
-        while (!done) {
-            ReadFlags(slots);
-            done = true;
-            for (int32_t c = 0; c < aivNum_; ++c) {
-                if (slots.GetValue(c * FLAG_STRIDE) < value) {
-                    done = false;
-                    break;
-                }
-            }
-            DoneReading(slots);
-        }
-    }
-
-    __aicore__ inline void WriteFlag(const LocalTensor<int32_t>& own, int32_t value)
-    {
-        PipeBarrier<PIPE_ALL>();     // the stage's stores have landed before the slot announces them
-        own.SetValue(0, value);
-        SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
-        WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
-        DataCopyParams p;
-        p.blockCount = 1;
-        p.blockLen = 1;
-        p.srcStride = 0;
-        p.dstStride = 0;
-        DataCopy(flagGm_[aivIdx_ * FLAG_STRIDE], own, p);
-    }
-
-    // All slots go through MTE2: scalar loads from GM would need cache invalidation to see the other blocks.
-    __aicore__ inline void ReadFlags(const LocalTensor<int32_t>& slots)
-    {
-        DataCopyParams p;
-        p.blockCount = static_cast<uint16_t>(aivNum_);
-        p.blockLen = 1;
-        p.srcStride = 0;
-        p.dstStride = 0;
-        DataCopy(slots, flagGm_, p);
-        SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
-        WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
-    }
-
-    __aicore__ inline void DoneReading(const LocalTensor<int32_t>& slots)
-    {
-        SetFlag<HardEvent::S_MTE2>(EVENT_ID0);
-        WaitFlag<HardEvent::S_MTE2>(EVENT_ID0);
+        PipeBarrier<PIPE_ALL>();
+        CrossCoreSetFlag<0x0, PIPE_MTE3>(6);
+        CrossCoreWaitFlag(6);
     }
 
     __aicore__ inline void ProcessAiv()
@@ -3225,6 +3522,57 @@ private:
         }
         ProcessAivBody();
         DrainEvents();
+    }
+
+    // Expand the compact Q inputs into their own output rows. Each wave
+    // writes entirely beyond the unread prefix. The last row is local.
+    __aicore__ inline void ExpandQuery()
+    {
+        SyncVectors();
+        const int64_t cols = d_ + dr_;
+        LocalTensor<bfloat16_t> tmp = Ub()[OFF_WORK].ReinterpretCast<bfloat16_t>();
+        int64_t end = t_ * nHeads_;
+        while (end > 64) {
+            const int64_t begin = (end * cols + hckv_ - 1) / hckv_;
+            const int64_t per = (end - begin + aivNum_ - 1) / aivNum_;
+            const int64_t first = begin + aivIdx_ * per;
+            const int64_t last = first + per < end ? first + per : end;
+            // The full input of this wave ends before any destination.
+            // Pack up to 128 head vectors in 32 KiB, skipping the RoPE tail.
+            for (int64_t i = first; i < last; i += 128) {
+                DataCopyParams cp;
+                cp.blockCount = static_cast<uint16_t>(last - i < 128 ? last - i : 128);
+                cp.blockLen = static_cast<uint16_t>(d_ / 16);
+                cp.srcStride = static_cast<uint16_t>(dr_ / 16);
+                cp.dstStride = 0;
+                DataCopy(tmp, queryGm_[i * cols], cp);
+                SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+                WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+                cp.srcStride = 0;
+                cp.dstStride = static_cast<uint16_t>((hckv_ - d_) / 16);
+                DataCopy(queryGm_[i * hckv_], tmp, cp);
+                SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+                WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+            }
+            SyncVectors();
+            end = begin;
+        }
+        // Finish the entire overlapping prefix in one UB transfer. The
+        // 256-wide case otherwise stalls when ceil(2 * 320 / 512) == 2.
+        if (aivIdx_ == 0 && end > 1) {
+            DataCopyParams cp;
+            cp.blockCount = static_cast<uint16_t>(end);
+            cp.blockLen = static_cast<uint16_t>(d_ / 16);
+            cp.srcStride = static_cast<uint16_t>(dr_ / 16);
+            cp.dstStride = 0;
+            DataCopy(tmp, queryGm_, cp);
+            PipeBarrier<PIPE_ALL>();
+            cp.srcStride = 0;
+            cp.dstStride = static_cast<uint16_t>((hckv_ - d_) / 16);
+            DataCopy(queryGm_, tmp, cp);
+        }
+        SyncVectors();
+        SignalCross(0x2, F_S2);
     }
 
     __aicore__ inline void ProcessAivBody()
@@ -3283,11 +3631,11 @@ private:
             return;
         }
         Trace(0xB400, 0);
-        BarrierSw(MAGIC, true);
+        SyncVectors();
         Trace(0xB500, 0);
         StageNorm1Aiv();
         Trace(0xB600, 0);
-        BarrierSw(MAGIC + 1, false);
+        SyncVectors();
         Trace(0xB600, 1);
         if (!balanced_ || subId_ == 0) {     // sub-block 0 has seen every core pass the barrier
             SignalCross(0x2, F_BAR);
@@ -3298,7 +3646,7 @@ private:
         Trace(0xB700, 0);
         StageMat4Aiv();
         Trace(0xB800, 0);
-        BarrierSw(MAGIC + 2, false);
+        SyncVectors();
         Trace(0xB800, 1);
         if (stopLevel_ >= 3) {
             return;
@@ -3306,10 +3654,13 @@ private:
         Trace(0xB900, 2);
         StageNorm2Aiv();
         Trace(0xBA00, 0);
-        BarrierSw(MAGIC + 3, false);     // S4 shares its area with S2: every core is done with S4 first
+        SyncVectors();     // S4 shares its area with S2: every core is done with S4 first
         StageMat23Aiv();
         Trace(0xBD00, 0);
         CopyCache();
+        if (expand_) {
+            ExpandQuery();
+        }
         Trace(0xBE00, 0);
     }
 
@@ -3554,13 +3905,13 @@ private:
         PipeBarrier<PIPE_ALL>();
     }
 
-    TPipe pipe_;
+    TQue<TPosition::A1, 1> qHead_;
+    LocalTensor<bfloat16_t> cachedHead_;
     TQue<TPosition::A1, 2> qA1_;
     TQue<TPosition::B1, CO_SLOTS> qB1_;
     TQue<TPosition::A2, 2> qA2_;
     TQue<TPosition::B2, CO_SLOTS> qB2_;
     TQue<TPosition::CO1, 2> qCO1_;                 // L0C, ping-pong over the tiles
-    TBuf<TPosition::VECCALC> ubBuf_;
 
     GlobalTensor<bfloat16_t> tokenXGm_, wDqGm_, wUqQrGm_, wUkGm_, wDkvKrGm_;
     GlobalTensor<bfloat16_t> gammaCqGm_, gammaCkvGm_, ropeSinGm_, ropeCosGm_;
@@ -3594,6 +3945,7 @@ private:
     int32_t rowsPer_ = 0;
     int32_t ringDepth_ = 1;
     int64_t ringStride_ = 0;
+    bool expand_ = false;
     GM_ADDR ringA_ = nullptr;          // ring of core c: below ringSplit_ ringA_ + c * block, else
     GM_ADDR ringB_ = nullptr;          // ringB_ + (c - ringSplit_) * block, block = ringDepth_ * ringStride_
     int32_t ringSplit_ = 0;
