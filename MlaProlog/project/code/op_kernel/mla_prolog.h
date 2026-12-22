@@ -879,6 +879,10 @@ private:
                 AccumulateShort<4>(pan, wf, xbc, depth, mp);
                 continue;
             }
+            if (rows == 7) {
+                AccumulateShort<7>(pan, wf, xbc, depth, mp);
+                continue;
+            }
             if (rows == 8) {
                 AccumulateShort<8>(pan, wf, xbc, depth, mp);
                 continue;
