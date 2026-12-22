@@ -10,6 +10,46 @@ def blocks(t, limit=96):
 
 
 class CacheSchedule(unittest.TestCase):
+    def test_short_projection_dma(self):
+        for rows in range(5, 9):
+            depth = 128
+            pad = 8
+            # Accumulator, expanded X, BF16 result, two BF16 DMA slots
+            # per input and a single converted FP32 tile per input.
+            end = pad * 64 * 6 + depth * rows * 32 + depth * (64 + pad) * 8
+            self.assertLessEqual(end, 112 * 1024)
+            self.assertLessEqual(128 * 1024 + pad * 64 * 4, 146 * 1024)
+            self.assertEqual(1024 % depth, 0)
+            self.assertEqual(7168 // depth, 56)
+            for part in range(7):
+                self.assertEqual((part * 1024 // depth) % 2, 0)
+
+    def test_kv_task_rotation(self):
+        for cores in (16, 17, 20, 24, 32):
+            for q in range(1, 2 * cores + 1):
+                starts = [c if q >= cores else (c - q) % cores for c in range(cores)]
+                self.assertEqual(sorted(starts), list(range(cores)))
+                for tasks in (1, 5, cores - 1, cores, cores + 1, 3 * cores):
+                    seen = [i for start in starts for i in range(start, tasks, cores)]
+                    self.assertEqual(sorted(seen), list(range(tasks)))
+                    if q < cores:
+                        self.assertEqual(starts[q:], list(range(cores - q)))
+
+    def test_direct_s2_strided_tiles(self):
+        for heads in (1, 2, 4, 8, 16, 32, 64):
+            for dim in (64, 128, 256):
+                cols = dim + 64
+                pitch = heads * cols
+                for row in (0, 63, 95, 4095):
+                    cursor = row * pitch
+                    for h in range(heads):
+                        for c in range(0, cols, 128):
+                            offset = row * pitch + h * cols + c
+                            self.assertEqual(offset, cursor)
+                            cursor += min(128, cols - c)
+                    self.assertEqual(cursor, (row + 1) * pitch)
+                    self.assertLessEqual(cursor, (row + 1) * heads * 512)
+
     def test_cube_front_rings(self):
         for t in range(8, 65, 8):
             for heads in (1, 2, 4):

@@ -760,7 +760,7 @@ private:
             ProjectPanels(bGm, bCol0, ldb, rows, cGm, cRow0 * ldc + cCol0, ldc);
             return;
         }
-        const int32_t depth = ChunkDepth(rows);
+        const int32_t depth = rows >= 5 && rows <= 8 && lda == 7168 ? 128 : ChunkDepth(rows);
         // Brcb needs eight-row alignment. Accumulate only live rows.
         const int32_t rpad = (rows + 7) & ~7;
         const int32_t accElems = rpad * CGB;
@@ -776,9 +776,10 @@ private:
         const int32_t offOut = offXbc + (strided ? depth * rows : 8 * rpad) * 8 * 4;
         const int32_t offWb = offOut + accElems * 2;
         const int32_t offWf = offWb + 2 * depth * CGB * 2;
-        const int32_t offXb = offWf + 2 * depth * CGB * 4;
+        const int32_t slots = depth == 128 ? 1 : 2;
+        const int32_t offXb = offWf + slots * depth * CGB * 4;
         const int32_t offXf = offXb + 2 * rpad * depth * 2;
-        const int32_t offXT = offXf + 2 * rpad * depth * 4;
+        const int32_t offXT = offXf + slots * rpad * depth * 4;
         const int32_t offPan = OFF_CACHE_IDX;   // cache_index buffer: not in use during the matmul stages
 
         LocalTensor<float> acc = ubBuf_.Get<float>()[offAcc / 4];
@@ -790,11 +791,11 @@ private:
         LocalTensor<bfloat16_t> wb0 = ubBuf_.Get<bfloat16_t>()[offWb / 2];
         LocalTensor<bfloat16_t> wb1 = wb0[depth * CGB];
         LocalTensor<float> wf0 = ubBuf_.Get<float>()[offWf / 4];
-        LocalTensor<float> wf1 = wf0[depth * CGB];
+        LocalTensor<float> wf1 = wf0[(slots - 1) * depth * CGB];
         LocalTensor<bfloat16_t> xb0 = ubBuf_.Get<bfloat16_t>()[offXb / 2];
         LocalTensor<bfloat16_t> xb1 = xb0[rpad * depth];
         LocalTensor<float> xf0 = ubBuf_.Get<float>()[offXf / 4];
-        LocalTensor<float> xf1 = xf0[rpad * depth];
+        LocalTensor<float> xf1 = xf0[(slots - 1) * rpad * depth];
 
         BinaryRepeatParams mp;                  // repeat r = row r; src1: every block reads broadcast block r
         mp.dstBlkStride = 1;
@@ -957,7 +958,7 @@ private:
         const LocalTensor<bfloat16_t>& xb0, const LocalTensor<bfloat16_t>& xb1,
         const LocalTensor<bfloat16_t>& wb0, const LocalTensor<bfloat16_t>& wb1)
     {
-        const int32_t depth = ChunkDepth(rows);
+        const int32_t depth = rows >= 5 && rows <= 8 && lda == 7168 ? 128 : ChunkDepth(rows);
         const int32_t cur = ci & 1;
         const int64_t kc = static_cast<int64_t>(ci) * depth;
         DataCopyParams xp;
@@ -1771,7 +1772,7 @@ private:
     __aicore__ inline void CubeTile(
         const GlobalTensor<bfloat16_t>& aGm, int64_t aBase, int64_t lda,
         const GlobalTensor<bfloat16_t>& bGm, int64_t bBase, int64_t ldb,
-        int32_t mCur, int32_t wSub, int32_t kTotal, int32_t stripW, int64_t queryOffset = -1)
+        int32_t mCur, int32_t wSub, int32_t kTotal, int32_t stripW, int64_t queryOffset = -1, int64_t s2Offset = -1)
     {
         const int32_t mPad = (mCur + 15) & ~15;
         const int32_t m1 = mPad >> 4;
@@ -1944,6 +1945,17 @@ private:
         qCO1_.EnQue(l0c);
         LocalTensor<float> l0cR = qCO1_.DeQue<float>();
 
+        if (s2Offset >= 0) {
+            FixpipeParamsV220 fp;
+            fp.nSize = static_cast<uint16_t>(wSub);
+            fp.mSize = static_cast<uint16_t>(mCur);
+            fp.srcStride = static_cast<uint32_t>(mPad);
+            fp.dstStride = static_cast<uint32_t>(cols2_);
+            fp.quantPre = QuantMode_t::F322BF16;
+            Fixpipe<bfloat16_t, float, CFG_ROW_MAJOR>(s2Gm_[s2Offset], l0cR, fp);
+            qCO1_.FreeTensor(l0cR);
+            return;
+        }
         if (queryOffset >= 0) {
             // Mat3 has no downstream normalization. Convert once in FIX
             // and write the final strided query tile without a ring trip.
@@ -2189,12 +2201,22 @@ private:
         }
     }
 
+    // Place the first KV tasks on the unused suffix of the Q core grid.
+    __aicore__ inline int32_t FirstKVTask(int32_t core) const
+    {
+        const int32_t q = nR_ * c1Blocks_;
+        if (q >= P_ || stopLevel_ != 0) {
+            return core;
+        }
+        return core >= q ? core - q : core + P_ - q;
+    }
+
     __aicore__ inline void StageMat4Aic()
     {
         Trace(0xA400, 0);
         const int32_t cols = static_cast<int32_t>(hckv_ + dr_);
         const int32_t tasks = nR_ * c4Blocks_;
-        for (int32_t task = core_; task < tasks; task += P_) {
+        for (int32_t task = FirstKVTask(core_); task < tasks; task += P_) {
             Trace(0xA500, static_cast<uint32_t>(task));
             const int32_t cb = task % c4Blocks_;
             const int64_t row0 = static_cast<int64_t>(task / c4Blocks_) * rowsPer_;
@@ -2235,6 +2257,12 @@ private:
         }
     }
 
+    __aicore__ inline bool DirectS2() const
+    {
+        // A zero cap and strict LT never select a replay lane.
+        return expand_ && band2_ == 0.0f && fixMode_ == 0 && stopLevel_ == 0;
+    }
+
     __aicore__ inline void StageMat23Aic()
     {
         const int32_t cols = static_cast<int32_t>(d_ + dr_);
@@ -2251,8 +2279,18 @@ private:
                 int32_t ns = 1;
                 int32_t w = 0;
                 Mat2Tile(c, cols, ns, w);
-                CubeSuperTile(s1Gm_, row0 * hcq_, hcq_, wUqQrGm_, static_cast<int64_t>(h) * cols + c, cols2_, mCur,
-                              ns, w, static_cast<int32_t>(hcq_), strip2_);
+                if (DirectS2()) {
+                    if (!countOnly_) {
+                        for (int32_t j = 0; j < ns; ++j) {
+                            const int64_t col = static_cast<int64_t>(h) * cols + c + j * w;
+                            CubeTile(s1Gm_, row0 * hcq_, hcq_, wUqQrGm_, col, cols2_, mCur, w,
+                                     static_cast<int32_t>(hcq_), strip2_, -1, row0 * cols2_ + col);
+                        }
+                    }
+                } else {
+                    CubeSuperTile(s1Gm_, row0 * hcq_, hcq_, wUqQrGm_, static_cast<int64_t>(h) * cols + c, cols2_, mCur,
+                                  ns, w, static_cast<int32_t>(hcq_), strip2_);
+                }
                 c += ns * w;
             }
             if (expand_) {
@@ -2272,6 +2310,9 @@ private:
             }
         }
         if (expand_ && !countOnly_) {
+            if (DirectS2()) {
+                SignalVecAiv(readyId_);
+            }
             CrossCoreWaitFlag(F_S2);
             // The first 128 columns contain the input. Write that tile last,
             // after the other three tiles have finished reading the same head.
@@ -3219,7 +3260,7 @@ private:
     {
         const int32_t cols = static_cast<int32_t>(hckv_ + dr_);
         const int32_t tasks = nR_ * c4Blocks_;
-        for (int32_t task = aicOfAiv_; task < tasks; task += P_) {
+        for (int32_t task = FirstKVTask(aicOfAiv_); task < tasks; task += P_) {
             const int32_t cb = task % c4Blocks_;
             const int64_t row0 = static_cast<int64_t>(task / c4Blocks_) * rowsPer_;
             const int32_t mCur = RowCount(row0);
@@ -3544,7 +3585,10 @@ private:
     {
         const int32_t cols = static_cast<int32_t>(d_ + dr_);
         const int32_t tasks = nR_ * static_cast<int32_t>(nHeads_);
-        for (int32_t task = aicOfAiv_; task < tasks; task += P_) {
+        if (DirectS2()) {
+            CrossCoreWaitFlag(readyId_);
+        }
+        for (int32_t task = aicOfAiv_; !DirectS2() && task < tasks; task += P_) {
             const int32_t h = task % nHeads_;
             const int64_t row0 = static_cast<int64_t>(task / nHeads_) * rowsPer_;
             const int32_t mCur = RowCount(row0);
@@ -3946,23 +3990,32 @@ private:
         if (stopLevel_ >= 1 && stopLevel_ < 60) {   // probe: 1..59 = stage 1 only
             return;
         }
+        if (DirectS2()) {
+            PipeBarrier<PIPE_ALL>();
+            StageMat4Aiv();
+        }
         Trace(0xB400, 0);
         SyncVectors();
         Trace(0xB500, 0);
         StageNorm1Aiv();
         Trace(0xB600, 0);
-        SyncVectors();
+        if (DirectS2()) {
+            PipeBarrier<PIPE_ALL>();
+        } else {
+            SyncVectors();
+        }
         Trace(0xB600, 1);
-        if (!balanced_ || subId_ == 0) {     // sub-block 0 has seen every core pass the barrier
+        if (!DirectS2() && (!balanced_ || subId_ == 0)) {     // sub-block 0 has seen every core pass the barrier
             SignalCross(0x2, F_BAR);
         }
         if ((stopLevel_ >= 2 && stopLevel_ < 60) || stopLevel_ == 62 || stopLevel_ == 64) {
             return;                             // probe: 62 / 64 = nothing after norm1
         }
         Trace(0xB700, 0);
-        StageMat4Aiv();
-        Trace(0xB800, 0);
-        SyncVectors();
+        if (!DirectS2()) {
+            StageMat4Aiv();
+            SyncVectors();
+        }
         Trace(0xB800, 1);
         if (stopLevel_ >= 3) {
             return;
@@ -3971,6 +4024,10 @@ private:
         StageNorm2Aiv();
         Trace(0xBA00, 0);
         SyncVectors();     // S4 shares its area with S2: every core is done with S4 first
+        // Direct FIX writes must wait until S4 is retired on every AIV.
+        if (DirectS2() && (!balanced_ || subId_ == 0)) {
+            SignalCross(0x2, F_BAR);
+        }
         StageMat23Aiv();
         Trace(0xBD00, 0);
         CopyCache();

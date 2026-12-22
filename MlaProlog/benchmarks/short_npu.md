@@ -35,7 +35,7 @@ DEVICE_ID=0 python3 benchmarks/short_npu.py --rows 5 6 7 8
 
 4 和 9 行的首投影未切换到新路径。两组对照也有波动，6 行在独立构建测试与交替复测中的变化方向相反。暂不替换默认内核。CSV 中 panels 和 separate 阶段的 run 按同形状同版本编号，paired 按每种形状内的全局执行次序编号。独立构建阶段的 31 组测试均通过参考程序验证，124 个输出在同形状下哈希一致。
 
-在仓库根目录的独立工作树中执行以下命令可复现 wide。补丁包含缓冲区边界测试，未提交 CANNJudge。
+在历史版本 `4fe9648` 的独立工作树根目录执行以下命令可复现 wide。后续的 join58 已对 5 至 8 行启用 K128，当前分支无需套用历史补丁。
 
 ```bash
 git apply --check --directory=MlaProlog MlaProlog/benchmarks/short_k128.patch
