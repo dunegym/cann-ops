@@ -1456,6 +1456,8 @@ public:
         stripDelay_ = tiling->stripDelay;
         zeroCount_ = tiling->zeroCount != 0;
         freeOrder_ = tiling->freeOrder;
+        kc_ = true;                             // the A tile of the Cube k loop goes to L1 in 512-k chunks
+        ropeB_ = true;                          // RoPE of the query heads 32 rows at a time
         noInitBar_ = tiling->noInitBar != 0;
         warm_ = tiling->warm;
         noImgEv_ = tiling->noImgEv != 0;
@@ -1530,11 +1532,14 @@ public:
             if (stopLevel_ == 21) {                    // probe: no cube buffers at all
                 return;
             }
-            pipe_.InitBuffer(qA1_, 2, L1_SLOT);
+            pipe_.InitBuffer(qA1_, 3, L1_SLOT);       // depth 3 since the piped loop (MLA_B_PIPE) keeps one copy ahead
             if (expand_ && d_ == 256) {
                 pipe_.InitBuffer(qHead_, 1, RMAX * 256 * 2);
             }
-            pipe_.InitBuffer(qB1_, CO_SLOTS, L1_SLOT);
+            pipe_.InitBuffer(qB1_, 3, L1_SLOT);
+            if (kc_) {                                // development (MLA_B_KC): A chunks of 512 k, depth 2
+                pipe_.InitBuffer(qA1c_, 2, RMAX * 512 * 2);
+            }
             pipe_.InitBuffer(qA2_, 2, L1_SLOT);
             pipe_.InitBuffer(qB2_, CO_SLOTS, L1_SLOT);
             pipe_.InitBuffer(qCO1_, 2, static_cast<int32_t>(tiling->l0cKb) > 0 ? static_cast<int32_t>(tiling->l0cKb) * 1024
@@ -1646,53 +1651,72 @@ private:
     // C[rows, wSub] = A[rows, K] * B[K, wSub], one TQue-managed tile exactly like the tile routine of the validated
     // hybrid kernel (L0C ping-pong over the tiles, every event owned by a TQue).  The column strips of the result go
     // to the ring; READY for them is raised by SignalVecAiv once the tile has landed.
-    __aicore__ inline void CubeTile(
+    // development (MLA_B_OFETCH): columns of B fetched per row.  A tile narrower than 128 columns is fetched with
+    // 128 when the row of B holds them and a row is at least 1 KiB (256-byte blocks are about twice as fast on
+    // MTE2 as 192-byte ones); the LoadData still takes the tile's own column fractals.
+    __aicore__ inline int32_t FetchCols(int64_t bBase, int64_t ldb, int32_t wSub) const
+    {
+        (void)bBase;
+        (void)ldb;
+        return wSub;
+    }
+
+    // development (MLA_B_PIPE): the two GM -> L1 copies of one k tile (the same parameters as the loop of CubeTile)
+    __aicore__ inline void LoadTileToL1(
         const GlobalTensor<bfloat16_t>& aGm, int64_t aBase, int64_t lda,
         const GlobalTensor<bfloat16_t>& bGm, int64_t bBase, int64_t ldb,
-        int32_t mCur, int32_t wSub, int32_t kTotal, int32_t stripW, int64_t queryOffset = -1)
+        int32_t mCur, int32_t mPad, int32_t wSub, int32_t k0, int32_t kCur)
+    {
+        LocalTensor<bfloat16_t> l1a = qA1_.AllocTensor<bfloat16_t>();
+        Nd2NzParams pA;
+        pA.ndNum = 1;
+        pA.nValue = static_cast<uint16_t>(mCur);
+        pA.dValue = static_cast<uint16_t>(kCur);
+        pA.srcNdMatrixStride = 0;
+        pA.srcDValue = static_cast<uint16_t>(lda);
+        pA.dstNzC0Stride = static_cast<uint16_t>(mPad);
+        pA.dstNzNStride = 1;
+        pA.dstNzMatrixStride = 0;
+        DataCopy(l1a, aGm[aBase + k0], pA);
+        qA1_.EnQue(l1a);
+
+        LocalTensor<bfloat16_t> l1b = qB1_.AllocTensor<bfloat16_t>();
+        Nd2NzParams pB;
+        pB.ndNum = 1;
+        pB.nValue = static_cast<uint16_t>(kCur);
+        pB.dValue = static_cast<uint16_t>(FetchCols(bBase, ldb, wSub));
+        pB.srcNdMatrixStride = 0;
+        pB.srcDValue = static_cast<uint16_t>(ldb);
+        pB.dstNzC0Stride = static_cast<uint16_t>(kCur);
+        pB.dstNzNStride = 1;
+        pB.dstNzMatrixStride = 0;
+        DataCopy(l1b, bGm[bBase + static_cast<int64_t>(k0) * ldb], pB);
+        qB1_.EnQue(l1b);
+    }
+
+    // development (MLA_B_PIPE): the k loop of CubeTile with the copies one tile ahead; C[rows, wSub] += A[rows, K] * B[K, wSub]
+    __aicore__ inline void CubeLoopPiped(
+        const GlobalTensor<bfloat16_t>& aGm, int64_t aBase, int64_t lda,
+        const GlobalTensor<bfloat16_t>& bGm, int64_t bBase, int64_t ldb,
+        int32_t mCur, int32_t wSub, int32_t kTotal, int32_t kTile, const LocalTensor<float>& l0c)
     {
         const int32_t mPad = (mCur + 15) & ~15;
         const int32_t m1 = mPad >> 4;
         const int32_t n1 = wSub >> 4;
-        const int32_t kTile = cubeFront_ && wSub > 64 ? 64 : 128;   // mPad * kTile and kTile * wSub fit a slot
-
-        LocalTensor<float> l0c = qCO1_.AllocTensor<float>();
-        for (int32_t k0 = 0; k0 < kTotal; k0 += kTile) {
+        const int32_t nIt = (kTotal + kTile - 1) / kTile;
+        LoadTileToL1(aGm, aBase, lda, bGm, bBase, ldb, mCur, mPad, wSub, 0, kTile <= kTotal ? kTile : kTotal);
+        for (int32_t it = 0; it < nIt; ++it) {
+            const int32_t k0 = it * kTile;
             const int32_t kCur = (k0 + kTile <= kTotal) ? kTile : (kTotal - k0);
             const int32_t k1 = kCur >> 4;
-
-            // GM -> L1 (Nd2Nz)
-            const bool cached = expand_ && queryOffset >= 0 && d_ == 256;
-            if (!cached) {
-                LocalTensor<bfloat16_t> l1a = qA1_.AllocTensor<bfloat16_t>();
-                Nd2NzParams pA;
-                pA.ndNum = 1;
-                pA.nValue = static_cast<uint16_t>(mCur);
-                pA.dValue = static_cast<uint16_t>(kCur);
-                pA.srcNdMatrixStride = 0;
-                pA.srcDValue = static_cast<uint16_t>(lda);
-                pA.dstNzC0Stride = static_cast<uint16_t>(mPad);
-                pA.dstNzNStride = 1;
-                pA.dstNzMatrixStride = 0;
-                DataCopy(l1a, aGm[aBase + k0], pA);
-                qA1_.EnQue(l1a);
+            if (it + 1 < nIt) {                       // the next tile's copies go out before this tile is consumed
+                const int32_t kn = k0 + kTile;
+                LoadTileToL1(aGm, aBase, lda, bGm, bBase, ldb, mCur, mPad, wSub, kn,
+                             (kn + kTile <= kTotal) ? kTile : (kTotal - kn));
             }
 
-            LocalTensor<bfloat16_t> l1b = qB1_.AllocTensor<bfloat16_t>();
-            Nd2NzParams pB;
-            pB.ndNum = 1;
-            pB.nValue = static_cast<uint16_t>(kCur);
-            pB.dValue = static_cast<uint16_t>(wSub);
-            pB.srcNdMatrixStride = 0;
-            pB.srcDValue = static_cast<uint16_t>(ldb);
-            pB.dstNzC0Stride = static_cast<uint16_t>(kCur);
-            pB.dstNzNStride = 1;
-            pB.dstNzMatrixStride = 0;
-            DataCopy(l1b, bGm[bBase + static_cast<int64_t>(k0) * ldb], pB);
-            qB1_.EnQue(l1b);
-
             // L1 -> L0A (zZ: [m1, k1, 16(M), 16(K)])
-            LocalTensor<bfloat16_t> l1aR = cached ? cachedHead_[k0 * mPad] : qA1_.DeQue<bfloat16_t>();
+            LocalTensor<bfloat16_t> l1aR = qA1_.DeQue<bfloat16_t>();
             LocalTensor<bfloat16_t> l0a = qA2_.AllocTensor<bfloat16_t>();
             LoadData2DParams lpA;
             lpA.startIndex = 0;
@@ -1705,7 +1729,7 @@ private:
                 LoadData(l0a[mi * k1 * FRAC], l1aR[mi * FRAC], lpA);
             }
             qA2_.EnQue(l0a);
-            if (!cached) { qA1_.FreeTensor(l1aR); }
+            qA1_.FreeTensor(l1aR);
 
             // L1 -> L0B (nZ: [k1, n1, 16(N), 16(K)])
             LocalTensor<bfloat16_t> l1bR = qB1_.DeQue<bfloat16_t>();
@@ -1729,6 +1753,178 @@ private:
             mp.m = static_cast<uint16_t>(mPad);
             mp.n = static_cast<uint16_t>(wSub);
             mp.k = static_cast<uint16_t>(kCur);
+            mp.cmatrixInitVal = (it == 0);
+            mp.cmatrixSource = false;
+            Mmad(l0c, l0aR, l0bR, mp);
+            if (it == 0) {
+                Mmad(l0c, l0aR, l0bR, mp);        // as in the original loop: the first Mmad is issued twice
+            }
+            qA2_.FreeTensor(l0aR);
+            qB2_.FreeTensor(l0bR);
+        }
+    }
+
+    __aicore__ inline void CubeTile(
+        const GlobalTensor<bfloat16_t>& aGm, int64_t aBase, int64_t lda,
+        const GlobalTensor<bfloat16_t>& bGm, int64_t bBase, int64_t ldb,
+        int32_t mCur, int32_t wSub, int32_t kTotal, int32_t stripW, int64_t queryOffset = -1)
+    {
+        const int32_t mPad = (mCur + 15) & ~15;
+        const int32_t m1 = mPad >> 4;
+        const int32_t n1 = wSub >> 4;
+        const int32_t kTile = cubeFront_ && wSub > 64 ? 64 : 128;   // mPad * kTile and kTile * wSub fit a slot
+
+        LocalTensor<float> l0c = qCO1_.AllocTensor<float>();
+        if (oneAic_ && !(expand_ && queryOffset >= 0 && d_ == 256)) {   // development (MLA_B_PIPE): copies one tile ahead
+            CubeLoopPiped(aGm, aBase, lda, bGm, bBase, ldb, mCur, wSub, kTotal, kTile, l0c);
+        } else {
+        // development (MLA_B_KC): A in chunks of 512 k along k (rows of 1 KiB); 0 = one k tile a step
+        const int32_t kChunk = kc_ ? 512 : 0;
+        int32_t aEnd = 0;                        // end (in k) of the A chunk held in aChunk
+        bool aHeld = false;
+        LocalTensor<bfloat16_t> aChunk;
+        for (int32_t k0 = 0; k0 < kTotal; k0 += kTile) {
+            const int32_t kCur = (k0 + kTile <= kTotal) ? kTile : (kTotal - k0);
+            const int32_t k1 = kCur >> 4;
+
+            // GM -> L1 (Nd2Nz)
+            const bool cached = expand_ && queryOffset >= 0 && d_ == 256;
+            if (!cached && kChunk != 0) {
+                if (k0 >= aEnd) {                // a new chunk every 512 k
+                    aEnd = (k0 + kChunk <= kTotal) ? k0 + kChunk : kTotal;
+                    LocalTensor<bfloat16_t> l1a = qA1c_.AllocTensor<bfloat16_t>();
+                    Nd2NzParams pA;
+                    pA.ndNum = 1;
+                    pA.nValue = static_cast<uint16_t>(mCur);
+                    pA.dValue = static_cast<uint16_t>(aEnd - k0);
+                    pA.srcNdMatrixStride = 0;
+                    pA.srcDValue = static_cast<uint16_t>(lda);
+                    pA.dstNzC0Stride = static_cast<uint16_t>(mPad);
+                    pA.dstNzNStride = 1;
+                    pA.dstNzMatrixStride = 0;
+                    DataCopy(l1a, aGm[aBase + k0], pA);
+                    qA1c_.EnQue(l1a);
+                }
+            } else if (!cached) {
+                LocalTensor<bfloat16_t> l1a = qA1_.AllocTensor<bfloat16_t>();
+                Nd2NzParams pA;
+                pA.ndNum = 1;
+                pA.nValue = static_cast<uint16_t>(mCur);
+                pA.dValue = static_cast<uint16_t>(kCur);
+                pA.srcNdMatrixStride = 0;
+                pA.srcDValue = static_cast<uint16_t>(lda);
+                pA.dstNzC0Stride = static_cast<uint16_t>(mPad);
+                pA.dstNzNStride = 1;
+                pA.dstNzMatrixStride = 0;
+                DataCopy(l1a, aGm[aBase + k0], pA);
+                qA1_.EnQue(l1a);
+            }
+
+            // B -> L1 in whole aligned 128-column blocks of the row (development MLA_B_ABLOCK): one or two blocks
+            // cover the tile's columns; the tile's own column fractals are picked at LoadData below
+            const int32_t col = static_cast<int32_t>(bBase % ldb);
+            int32_t first = col;
+            int32_t nBlk = 1;
+            int32_t dCols = FetchCols(bBase, ldb, wSub);
+            if (freeOrder_ != 0 && !cubeFront_) {      // the fx kernel's tiles only (cubeFront measured +0…+10 us with it)
+                first = col & ~127;
+                nBlk = (col + wSub + 127) / 128 - col / 128;
+                dCols = 128;
+                if (first + 128 * nBlk > ldb) {      // the row of B does not hold the whole block(s): the plain copy
+                    first = col;
+                    nBlk = 1;
+                    dCols = wSub;
+                }
+            }
+            const int64_t rowBase = bBase - col + static_cast<int64_t>(k0) * ldb;
+            LocalTensor<bfloat16_t> l1b = qB1_.AllocTensor<bfloat16_t>();
+            Nd2NzParams pB;
+            pB.ndNum = 1;
+            pB.nValue = static_cast<uint16_t>(kCur);
+            pB.dValue = static_cast<uint16_t>(dCols);
+            pB.srcNdMatrixStride = 0;
+            pB.srcDValue = static_cast<uint16_t>(ldb);
+            pB.dstNzC0Stride = static_cast<uint16_t>(kCur);
+            pB.dstNzNStride = 1;
+            pB.dstNzMatrixStride = 0;
+            DataCopy(l1b, bGm[rowBase + first], pB);
+            qB1_.EnQue(l1b);
+            LocalTensor<bfloat16_t> l1bB;
+            if (nBlk == 2) {
+                l1bB = qB1_.AllocTensor<bfloat16_t>();
+                DataCopy(l1bB, bGm[rowBase + first + 128], pB);
+                qB1_.EnQue(l1bB);
+            }
+
+            // L1 -> L0A (zZ: [m1, k1, 16(M), 16(K)])
+            LocalTensor<bfloat16_t> l1aR;
+            const int32_t kf = (k0 % 512) >> 4;   // development (MLA_B_KC): k fractal of the step inside the chunk
+            if (cached) {
+                l1aR = cachedHead_[k0 * mPad];
+            } else if (kChunk != 0) {
+                if (!aHeld) {                        // once per chunk: the steps of the chunk read the same slot
+                    aChunk = qA1c_.DeQue<bfloat16_t>();
+                    aHeld = true;
+                }
+                l1aR = aChunk[kf * m1 * FRAC];
+            } else {
+                l1aR = qA1_.DeQue<bfloat16_t>();
+            }
+            LocalTensor<bfloat16_t> l0a = qA2_.AllocTensor<bfloat16_t>();
+            LoadData2DParams lpA;
+            lpA.startIndex = 0;
+            lpA.repeatTimes = static_cast<uint8_t>(k1);
+            lpA.srcStride = static_cast<uint16_t>(m1);
+            lpA.dstGap = 0;
+            lpA.sid = 0;
+            lpA.ifTranspose = false;
+            for (int32_t mi = 0; mi < m1; ++mi) {
+                LoadData(l0a[mi * k1 * FRAC], l1aR[mi * FRAC], lpA);
+            }
+            qA2_.EnQue(l0a);
+            if (kChunk != 0 && !cached) {
+                if (k0 + kTile >= aEnd) {        // the last step of the chunk: the slot goes back
+                    qA1c_.FreeTensor(aChunk);
+                    aHeld = false;
+                }
+            } else if (!cached) {
+                qA1_.FreeTensor(l1aR);
+            }
+
+            // L1 -> L0B (nZ: [k1, n1, 16(N), 16(K)]).  L1 holds [column fractal][k fractal][16][16]: column fractal f
+            // of k fractal ki sits at (f * k1 + ki) * FRAC of its block
+            LocalTensor<bfloat16_t> l1bR = qB1_.DeQue<bfloat16_t>();
+            LocalTensor<bfloat16_t> l1bRB = nBlk == 2 ? qB1_.DeQue<bfloat16_t>() : l1bR;
+            LocalTensor<bfloat16_t> l0b = qB2_.AllocTensor<bfloat16_t>();
+            LoadData2DParams lpB;
+            lpB.startIndex = 0;
+            lpB.repeatTimes = static_cast<uint8_t>(n1);
+            lpB.srcStride = static_cast<uint16_t>(k1);
+            lpB.dstGap = 0;
+            lpB.sid = 0;
+            lpB.ifTranspose = true;
+            const int32_t f0 = (col - first) >> 4;             // first column fractal of the tile inside block 0
+            const int32_t n0 = nBlk == 2 ? (8 - f0) : n1;      // column fractals of the tile that lie in block 0
+            for (int32_t ki = 0; ki < k1; ++ki) {
+                lpB.repeatTimes = static_cast<uint8_t>(n0);
+                LoadData(l0b[ki * n1 * FRAC], l1bR[(f0 * k1 + ki) * FRAC], lpB);
+                if (nBlk == 2) {
+                    lpB.repeatTimes = static_cast<uint8_t>(n1 - n0);
+                    LoadData(l0b[(ki * n1 + n0) * FRAC], l1bRB[ki * FRAC], lpB);
+                }
+            }
+            qB2_.EnQue(l0b);
+            qB1_.FreeTensor(l1bR);
+            if (nBlk == 2) {
+                qB1_.FreeTensor(l1bRB);
+            }
+
+            LocalTensor<bfloat16_t> l0aR = qA2_.DeQue<bfloat16_t>();
+            LocalTensor<bfloat16_t> l0bR = qB2_.DeQue<bfloat16_t>();
+            MmadParams mp;
+            mp.m = static_cast<uint16_t>(mPad);
+            mp.n = static_cast<uint16_t>(wSub);
+            mp.k = static_cast<uint16_t>(kCur);
             mp.cmatrixInitVal = (k0 == 0);
             mp.cmatrixSource = false;
             Mmad(l0c, l0aR, l0bR, mp);
@@ -1738,6 +1934,7 @@ private:
             }
             qA2_.FreeTensor(l0aR);
             qB2_.FreeTensor(l0bR);
+        }
         }
 
         qCO1_.EnQue(l0c);
@@ -1831,15 +2028,10 @@ private:
             }
             qCO1_.FreeTensor(l0cR);
         } else if (stopLevel_ != 14) {             // probe: 14 = Fixpipe only, no READY
-            if (freeOrder_ != 0) {                  // probe: free the L0C buffer first, as the hybrid kernel does
-                qCO1_.FreeTensor(l0cR);
-            }
             for (int32_t i = 0; i < nStrips; ++i) {
                 SignalVecAiv(readyId_);
             }
-            if (freeOrder_ == 0) {
-                qCO1_.FreeTensor(l0cR);
-            }
+            qCO1_.FreeTensor(l0cR);
         } else {
             qCO1_.FreeTensor(l0cR);
         }
@@ -3385,16 +3577,40 @@ private:
             const int32_t half = (mCur + 1) >> 1;
             const int32_t rBeg = subId_ == 0 ? 0 : half;
             const int32_t rEnd = subId_ == 0 ? half : mCur;
-            for (int32_t r = rBeg; r < rEnd; ++r) {
-                RopeRow(s2Gm_, (row0 + r) * cols2_ + static_cast<int64_t>(h) * cols + d_, row0 + r, queryRopeGm_,
-                        ((row0 + r) * nHeads_ + h) * dr_);
+            if (ropeB_) {                      // development (MLA_B_ROPEB): 32 rows at once
+                for (int32_t r = rBeg; r < rEnd; r += 32) {
+                    const int32_t R = rEnd - r < 32 ? rEnd - r : 32;
+                    RopeRows(s2Gm_, (row0 + r) * cols2_ + static_cast<int64_t>(h) * cols + d_, cols2_, row0 + r, dr_, R, R,
+                             queryRopeGm_, ((row0 + r) * nHeads_ + h) * dr_, static_cast<int64_t>(nHeads_) * dr_,
+                             r == rBeg);
+                }
+            } else {
+                for (int32_t r = rBeg; r < rEnd; ++r) {
+                    RopeRow(s2Gm_, (row0 + r) * cols2_ + static_cast<int64_t>(h) * cols + d_, row0 + r, queryRopeGm_,
+                            ((row0 + r) * nHeads_ + h) * dr_);
+                }
             }
+            PipeBarrier<PIPE_ALL>();
         }
         if (expand_) {
             SyncVectors();
-            for (int64_t i = aivIdx_; i < t_ * nHeads_; i += aivNum_) {
-                RopeRow(s2Gm_, i * cols + d_, i / nHeads_, queryRopeGm_, i * dr_);
+            if (ropeB_) {                      // development (MLA_B_ROPEB): up to 32 (token, head) rows a call, whole tokens
+                const int64_t per = (t_ + aivNum_ - 1) / aivNum_;   // while a token has fewer than 32 rows
+                const int64_t rowBeg = static_cast<int64_t>(aivIdx_) * per;
+                const int64_t rowEnd = rowBeg + per < t_ ? rowBeg + per : t_;
+                const int64_t step = nHeads_ < 32 ? (32 / nHeads_) * nHeads_ : 32;
+                const int32_t nh = static_cast<int32_t>(nHeads_);
+                for (int64_t i = rowBeg * nHeads_; i < rowEnd * nHeads_; i += step) {
+                    const int64_t rem = rowEnd * nHeads_ - i;
+                    RopeRows(s2Gm_, i * cols + d_, cols, i / nHeads_, 0, nh, static_cast<int32_t>(rem < step ? rem : step),
+                             queryRopeGm_, i * dr_, dr_, i == rowBeg * nHeads_);
+                }
+            } else {
+                for (int64_t i = aivIdx_; i < t_ * nHeads_; i += aivNum_) {
+                    RopeRow(s2Gm_, i * cols + d_, i / nHeads_, queryRopeGm_, i * dr_);
+                }
             }
+            PipeBarrier<PIPE_ALL>();
         }
     }
 
@@ -3445,6 +3661,102 @@ private:
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
         WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
         PipeBarrier<PIPE_ALL>();
+    }
+
+    // development (MLA_B_ROPEB): RoPE of R rows (R <= 32) at once, bit for bit as RopeRow does a row.  The source rows
+    // lie srcStep elements apart (the first at srcOff).  The cos / sin rows are those of tokens row, row + 1, ... when
+    // cosStep is dr_ (one source row a token); when cosStep is 0 the source rows are the (token, head) rows from token
+    // `row` on, nh rows a token, and the cos / sin rows of the call's tokens (one a token) go to all rows of their
+    // token.  Result i goes to dstOff + i * dstStep.  Row i is lanes 64 i .. 64 i + 63 of every buffer.  Scratch:
+    // OFF_WORK + 0 .. 60 KB.  tab: build the 32-row interleave table (it survives between the calls of one loop; the
+    // loop ends with PipeBarrier<PIPE_ALL>).
+    __aicore__ inline void RopeRows(const GlobalTensor<bfloat16_t>& srcGm, int64_t srcOff, int64_t srcStep, int64_t row,
+                                    int64_t cosStep, int32_t nh, int32_t R, const GlobalTensor<bfloat16_t>& dstGm,
+                                    int64_t dstOff, int64_t dstStep, bool tab)
+    {
+        LocalTensor<uint8_t> ub = Ub();
+        LocalTensor<uint32_t> table = ub[OFF_WORK].ReinterpretCast<uint32_t>();
+        LocalTensor<bfloat16_t> xB = ub[OFF_WORK + 8 * 1024].ReinterpretCast<bfloat16_t>();
+        LocalTensor<bfloat16_t> cosB = ub[OFF_WORK + 12 * 1024].ReinterpretCast<bfloat16_t>();
+        LocalTensor<bfloat16_t> sinB = ub[OFF_WORK + 16 * 1024].ReinterpretCast<bfloat16_t>();
+        LocalTensor<float> xF = ub[OFF_WORK + 20 * 1024].ReinterpretCast<float>();
+        LocalTensor<float> cosF = ub[OFF_WORK + 28 * 1024].ReinterpretCast<float>();
+        LocalTensor<float> sinF = ub[OFF_WORK + 36 * 1024].ReinterpretCast<float>();
+        LocalTensor<float> qF = ub[OFF_WORK + 44 * 1024].ReinterpretCast<float>();
+        LocalTensor<float> rotF = ub[OFF_WORK + 52 * 1024].ReinterpretCast<float>();
+        const int32_t drLen = static_cast<int32_t>(dr_);
+        const int32_t n = R * 64;
+        const int32_t nt = cosStep != 0 ? R : (R + nh - 1) / nh;   // the cos / sin rows of the call (one a token)
+        // the interleave table of every row: entry (i, lane) = rope[lane] + i * 256 bytes
+        if (tab) {
+            for (int32_t i = 0; i < 32; ++i) {
+                Adds(TableI(OFF_WORK + i * 256), TableI(OFF_ROPE), i * 256, 64);
+            }
+        }
+        DataCopyParams sp;
+        sp.blockCount = static_cast<uint16_t>(R);
+        sp.blockLen = 4;                                        // 64 bf16 = 128 bytes
+        sp.srcStride = static_cast<uint16_t>((srcStep * 2 - 128) / 32);
+        sp.dstStride = 0;
+        DataCopy(xB, srcGm[srcOff], sp);
+        DataCopy(cosB, ropeCosGm_[row * dr_], nt * drLen);
+        DataCopy(sinB, ropeSinGm_[row * dr_], nt * drLen);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        Cast(xF, xB, RoundMode::CAST_NONE, n);
+        Cast(cosF, cosB, RoundMode::CAST_NONE, nt * drLen);
+        Cast(sinF, sinB, RoundMode::CAST_NONE, nt * drLen);
+        PipeBarrier<PIPE_V>();
+        if (cosStep == 0) {                 // every loaded row (one a token) to all rows of its token
+            UnaryRepeatParams xr;           // last token group first: a group's source rows lie below the rows it writes
+            xr.dstBlkStride = 1;
+            xr.srcBlkStride = 1;
+            xr.dstRepStride = 8;
+            xr.srcRepStride = 0;
+            const uint64_t lanes = static_cast<uint64_t>(drLen);
+            for (int32_t g = nt - 1; g >= 0; --g) {
+                const int32_t rows = R - g * nh < nh ? R - g * nh : nh;
+                if (rows <= 1) {
+                    continue;
+                }
+                if (g != 0) {
+                    Adds(cosF[g * nh * drLen], cosF[g * drLen], 0.0f, lanes, static_cast<uint8_t>(rows), xr);
+                    Adds(sinF[g * nh * drLen], sinF[g * drLen], 0.0f, lanes, static_cast<uint8_t>(rows), xr);
+                } else {                    // row 0 keeps itself
+                    Adds(cosF[drLen], cosF, 0.0f, lanes, static_cast<uint8_t>(rows - 1), xr);
+                    Adds(sinF[drLen], sinF, 0.0f, lanes, static_cast<uint8_t>(rows - 1), xr);
+                }
+            }
+            PipeBarrier<PIPE_V>();
+        }
+        Gather(qF, xF, table, 0, n);           // the offsets of the table are relative to xF: one call, up to 2048 offsets
+        PipeBarrier<PIPE_V>();
+        // rotate_half row by row, the two instructions of RopeRow: lanes 0..31 of a row = -q[32..63] of the row, lanes
+        // 32..63 = q[0..31] + 0.  (The masked repeats over the rows, mask 0xFFFFFFFF with 8-block strides, wrote
+        // nothing on the device: the sin term of every row came out 0.)
+        const int32_t halfDr = drLen >> 1;
+        for (int32_t i = 0; i < R; ++i) {      // a barrier a row: without it the rows after the 16th came out wrong
+            PipeBarrier<PIPE_V>();
+            Muls(rotF[i * drLen], qF[i * drLen + halfDr], -1.0f, halfDr);
+            Adds(rotF[i * drLen + halfDr], qF[i * drLen], 0.0f, halfDr);
+        }
+        PipeBarrier<PIPE_V>();
+        Mul(qF, qF, cosF, n);
+        Mul(rotF, rotF, sinF, n);
+        PipeBarrier<PIPE_V>();
+        Add(qF, qF, rotF, n);
+        PipeBarrier<PIPE_V>();
+        Cast(xB, qF, RoundMode::CAST_RINT, n);
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        DataCopyParams dp;
+        dp.blockCount = static_cast<uint16_t>(R);
+        dp.blockLen = 4;
+        dp.srcStride = 0;
+        dp.dstStride = static_cast<uint16_t>((dstStep * 2 - 128) / 32);
+        DataCopy(dstGm[dstOff], xB, dp);
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
     }
 
     // the cache rows that no token writes keep their old content
@@ -3907,8 +4219,9 @@ private:
 
     TQue<TPosition::A1, 1> qHead_;
     LocalTensor<bfloat16_t> cachedHead_;
-    TQue<TPosition::A1, 2> qA1_;
-    TQue<TPosition::B1, CO_SLOTS> qB1_;
+    TQue<TPosition::A1, 3> qA1_;
+    TQue<TPosition::A1, 2> qA1c_;                  // development (MLA_B_KC): A chunks of 512 k
+    TQue<TPosition::B1, 3> qB1_;
     TQue<TPosition::A2, 2> qA2_;
     TQue<TPosition::B2, CO_SLOTS> qB2_;
     TQue<TPosition::CO1, 2> qCO1_;                 // L0C, ping-pong over the tiles
@@ -3972,6 +4285,8 @@ private:
     int32_t zeroStrips_ = 0;
     int32_t zeroSum_ = 0;
     int32_t freeOrder_ = 0;
+    bool kc_ = true;                             // A in 512-k chunks
+    bool ropeB_ = true;                          // RoPE of 32 rows at once
     bool noInitBar_ = false;
     int32_t warm_ = 0;
     bool aivStub_ = false;
