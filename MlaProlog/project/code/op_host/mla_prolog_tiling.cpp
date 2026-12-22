@@ -223,7 +223,7 @@ static ge::graphStatus MlaPrologTilingFunc(gert::TilingContext* context)
         tiling->balanced = static_cast<int32_t>(0);       // probe: balanced flag counts
         tiling->stripDelay = static_cast<int32_t>(0);      // probe: spin after READY
         tiling->zeroCount = static_cast<int32_t>(0);       // probe: count strip zeros
-        tiling->freeOrder = static_cast<int32_t>(0);       // probe: FreeTensor before READY
+        tiling->freeOrder = static_cast<int32_t>(1);   // development: B tiles in aligned 128-column blocks
         tiling->l0cKb = static_cast<int32_t>(0);          // probe: L0C slot size (KB)
         tiling->noInitBar = static_cast<int32_t>(0);      // probe: no barrier in the counting walk
         tiling->warm = static_cast<int32_t>(0);          // probe: warm-up tiles
@@ -237,12 +237,12 @@ static ge::graphStatus MlaPrologTilingFunc(gert::TilingContext* context)
         tiling->oneAic = static_cast<int32_t>(0);        // probe: only cube core 0 sends
         // Recompute projections near the BF16 midpoint. The first band
         // scales with magnitude, the second is capped at band2.
-        tiling->bandB0 = static_cast<float>(0.2e-6);
+        tiling->bandB0 = static_cast<float>(2e-07);
         tiling->bandV0 = 0.0f;
-        tiling->bandSlope = static_cast<float>(3.5e-6);
-        tiling->bandBmax = static_cast<float>(1.0e-5);
-        tiling->band2 = static_cast<float>(4.2e-6);      // K = Hcq: measured max 3.3e-6
-        double b3 = d <= 64 ? 4.0e-7 : (d <= 128 ? 8.0e-7 : 1.5e-6);        // K = D: maxima 2.4e-7 / 4.8e-7 / 9.5e-7
+        tiling->bandSlope = static_cast<float>(2e-06);
+        tiling->bandBmax = static_cast<float>(1e-05);
+        tiling->band2 = static_cast<float>(0.0);      // K = Hcq: measured max 3.3e-6
+        double b3 = 0.0;        // K = D: maxima 2.4e-7 / 4.8e-7 / 9.5e-7
         tiling->band3 = static_cast<float>(b3);
 
         size_t* currentWorkspace = context->GetWorkspaceSizes(1);
