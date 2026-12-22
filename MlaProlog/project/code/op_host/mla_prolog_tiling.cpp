@@ -187,7 +187,11 @@ static ge::graphStatus MlaPrologTilingFunc(gert::TilingContext* context)
         tiling->segBm = segBm;
         tiling->offS1 = offS1;
         tiling->segS1 = segS1;
-        tiling->offS4 = offS24;
+        // When space remains beyond the rings, allow S2 to start while
+        // the vector cores are still reading S4. No extra workspace.
+        const int64_t s4Bytes = CeilAlign<int64_t>(t * (hckv + dr) * 2, 512);
+        const bool separate = zero && arenaBytes + s4Bytes <= t * nHeads * hckv * 2;
+        tiling->offS4 = separate ? arenaBytes : offS24;
         tiling->segS4 = segS24;
         tiling->offS2 = offS24;
         tiling->segS2 = segS24;
@@ -198,7 +202,7 @@ static ge::graphStatus MlaPrologTilingFunc(gert::TilingContext* context)
         tiling->offRing = offRing;
         tiling->offRing2 = offRing2;
         tiling->ringSplit = ringSplit;
-        tiling->arenaBytes = arenaBytes;
+        tiling->arenaBytes = arenaBytes + (separate ? s4Bytes : 0);
         tiling->rowBlocks = static_cast<int32_t>(nR);
         tiling->rowsPerBlock = static_cast<int32_t>(rowsPer);
         tiling->ringDepth = static_cast<int32_t>(ringDepth);

@@ -73,6 +73,10 @@ void check(int t, int heads, int d, int cache, int cores) {
     assert(m.offBm + 1024 * m.rowBlocks <= m.offFlags);
     assert(m.offS2 + 2LL * t * std::max(576, heads * (d + 64)) <= m.offS1);
     assert(m.offRing + m.ringSplit * ring <= m.arenaBytes);
+    if (m.offS4 != m.offS2) {
+        assert(!m.fxInWs && m.offS4 >= m.offRing + m.ringSplit * ring);
+        assert(m.offS4 + 2LL * t * 576 <= m.arenaBytes);
+    }
     if (m.fxInWs) {
         assert(m.ringSplit == cores && ctx.ws >= m.arenaBytes);
     } else {

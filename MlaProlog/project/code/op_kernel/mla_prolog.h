@@ -1500,6 +1500,7 @@ public:
         // the areas live in the outputs (fxInWs = 0: the judge charges every declared workspace MB) or, as the
         // fallback, all in the workspace (fxInWs = 1); every area sits inside one segment at its byte offset
         expand_ = tiling->fxInWs == 0;
+        separateKV_ = tiling->offS4 != tiling->offS2;
         GM_ADDR wsBase = workspace + tiling->sysWsBytes + tiling->fxOff;
         GM_ADDR seg[5] = {query, query_rope, kv_cache_updated, kr_cache_updated, wsBase};
         if (tiling->fxInWs != 0) {
@@ -3999,13 +4000,13 @@ private:
         Trace(0xB500, 0);
         StageNorm1Aiv();
         Trace(0xB600, 0);
-        if (DirectS2()) {
+        if (DirectS2() && !separateKV_) {
             PipeBarrier<PIPE_ALL>();
         } else {
             SyncVectors();
         }
         Trace(0xB600, 1);
-        if (!DirectS2() && (!balanced_ || subId_ == 0)) {     // sub-block 0 has seen every core pass the barrier
+        if ((!DirectS2() || separateKV_) && (!balanced_ || subId_ == 0)) {     // sub-block 0 has seen every core pass the barrier
             SignalCross(0x2, F_BAR);
         }
         if ((stopLevel_ >= 2 && stopLevel_ < 60) || stopLevel_ == 62 || stopLevel_ == 64) {
@@ -4025,7 +4026,7 @@ private:
         Trace(0xBA00, 0);
         SyncVectors();     // S4 shares its area with S2: every core is done with S4 first
         // Direct FIX writes must wait until S4 is retired on every AIV.
-        if (DirectS2() && (!balanced_ || subId_ == 0)) {
+        if (DirectS2() && !separateKV_ && (!balanced_ || subId_ == 0)) {
             SignalCross(0x2, F_BAR);
         }
         StageMat23Aiv();
@@ -4319,6 +4320,7 @@ private:
     int32_t rowsPer_ = 0;
     int32_t ringDepth_ = 1;
     int64_t ringStride_ = 0;
+    bool separateKV_ = false;
     bool expand_ = false;
     GM_ADDR ringA_ = nullptr;          // ring of core c: below ringSplit_ ringA_ + c * block, else
     GM_ADDR ringB_ = nullptr;          // ringB_ + (c - ringSplit_) * block, block = ringDepth_ * ringStride_
