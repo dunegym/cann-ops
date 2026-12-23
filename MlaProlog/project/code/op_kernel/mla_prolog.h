@@ -112,15 +112,20 @@ __aicore__ inline float SqrtExact(float value)
     const int32_t e = static_cast<int32_t>(bits >> 23) - 127;
     const uint64_t mant = (bits & 0x7fffffu) | (1u << 23);
     const uint64_t num = mant << (23 + (e & 1));
-    // For x in [1,4), the secant (x + 2) / 3 underestimates sqrt(x)
-    // by at most 5.72%. Three integer Newton steps leave at most one
-    // excess unit at 24-bit precision. Correct it before rounding.
-    uint64_t root = (static_cast<uint32_t>(num >> 23) + (2u << 23)) / 3u;
+    // Q30 reciprocal square root on [1,4). Start from the secant
+    // through (1,1) and (4,1/2), then refine without variable division.
+    constexpr uint64_t unit = 1ULL << 30;
+    const uint64_t x = num >> 16;
+    uint64_t y = (7 * unit - x) / 6;
     #pragma unroll
-    for (int32_t i = 0; i < 3; ++i) {
-        root = (root + num / root) >> 1;
+    for (int32_t i = 0; i < 4; ++i) {
+        const uint64_t xy = (x * y) >> 30;
+        const uint64_t xyy = (xy * y) >> 30;
+        y = (y * (3 * unit - xyy)) >> 31;
     }
+    uint64_t root = (x * y) >> 37;
     root -= root * root > num;
+    root += (root + 1) * (root + 1) <= num;
     root += num - root * root > root;
     return FloatOf((static_cast<uint32_t>((e >> 1) + 126) << 23) + static_cast<uint32_t>(root));
 }
