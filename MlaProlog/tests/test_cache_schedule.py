@@ -37,6 +37,22 @@ class CacheSchedule(unittest.TestCase):
                         seen.extend(rms[:n])
                 self.assertEqual(seen, list(range(count)))
 
+    def test_rms_vector_pairing(self):
+        for rows in range(1, 49):
+            m8 = (rows + 7) // 8 * 8
+            for chunks in (4, 16):
+                # Keep the expression tree so reassociation is observable.
+                partial = [[(c, r) for r in range(rows)] for c in range(chunks)]
+                expected = partial.copy()
+                step = 1
+                while step < chunks:
+                    self.assertLessEqual(step * 2 * m8 // 8, 255)
+                    expected = [list(zip(a, b)) for a, b in zip(expected[::2], expected[1::2])]
+                    for c in range(0, chunks, 2 * step):
+                        partial[c] = list(zip(partial[c], partial[c + step]))
+                    step *= 2
+                self.assertEqual(partial[0], expected[0])
+
     def test_short_projection_dma(self):
         for rows in range(5, 9):
             depth = 128

@@ -3410,19 +3410,22 @@ private:
                     DataCopyExtParams{static_cast<uint16_t>(nChunks), static_cast<uint32_t>(mCur * 4),
                                       static_cast<uint32_t>((t8_ - mCur) * 4), 0, 0},
                     DataCopyPadExtParams<float>{false, 0, 0, 0});
-        SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
-        WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        // Each sub-block owns at most 48 rows. Use one repeat per
+        // adjacent pair and keep each partial at its leftmost chunk.
+        BinaryRepeatParams rp;
+        rp.dstBlkStride = rp.src0BlkStride = rp.src1BlkStride = 1;
+        for (int32_t step = 1; step < nChunks; step *= 2) {
+            const uint8_t stride = static_cast<uint8_t>(step * 2 * m8 / 8);
+            rp.dstRepStride = rp.src0RepStride = rp.src1RepStride = stride;
+            Add(sums, sums, sums[step * m8], static_cast<uint64_t>(mCur),
+                static_cast<uint8_t>(nChunks / (2 * step)), rp);
+            PipeBarrier<PIPE_V>();
+        }
+        PipeBarrier<PIPE_ALL>();
         for (int32_t r = 0; r < mCur; ++r) {
-            float s[16];
-            for (int32_t c = 0; c < nChunks; ++c) {
-                s[c] = sums.GetValue(c * m8 + r);
-            }
-            for (int32_t sz = nChunks; sz > 1; sz >>= 1) {
-                for (int32_t i = 0; i < (sz >> 1); ++i) {
-                    s[i] = s[2 * i] + s[2 * i + 1];
-                }
-            }
-            rmsRows.SetValue(r, SqrtExact(DivExact(s[0], n) + eps));
+            rmsRows.SetValue(r, SqrtExact(DivExact(sums.GetValue(r), n) + eps));
         }
         PipeBarrier<PIPE_ALL>();
     }
@@ -3447,10 +3450,12 @@ private:
         }
         LocalTensor<uint8_t> ub = Ub();
         LocalTensor<bfloat16_t> xB = ub[OFF_WORK + N_XB].ReinterpretCast<bfloat16_t>();
-        LocalTensor<bfloat16_t> gB = ub[OFF_WORK + N_GB].ReinterpretCast<bfloat16_t>();
+        LocalTensor<bfloat16_t> gB = ub[OFF_WORK + 64 * 1024].ReinterpretCast<bfloat16_t>();
         LocalTensor<bfloat16_t> oB = ub[OFF_WORK + N_OB].ReinterpretCast<bfloat16_t>();
         LocalTensor<float> rmsRows = Wf(N_RMS);
         RowRms(row0 + rBeg, rEnd - rBeg, 16, sum1Gm_, rmsRows, static_cast<int32_t>(hcq_), epsCq_);
+        // Reuse gamma across all row batches of this column range.
+        DataCopy(gB, gammaCqGm_[c0], cEnd - c0);
         for (int32_t r = rBeg; r < rEnd; r += NRMI) {
             const int32_t rows = (rEnd - r >= NRMI) ? NRMI : (rEnd - r);
             BatchRms(rmsRows, r - rBeg, rows);
@@ -3461,10 +3466,9 @@ private:
                 pi.srcStride = static_cast<uint16_t>((hcq_ - 96) * 2 / 32);
                 pi.dstStride = static_cast<uint16_t>((128 - 96) * 2 / 32);
                 DataCopy(xB, s1Gm_[(row0 + r) * hcq_ + c], pi);
-                DataCopy(gB, gammaCqGm_[c], 96);
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
                 WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-                NormFlat(xB, gB, rmsRows, oB);
+                NormFlat(xB, gB[c - c0], rmsRows, oB);
                 SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
                 WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
                 DataCopyParams po;
@@ -3551,7 +3555,7 @@ private:
         LocalTensor<uint8_t> last = ub[OFF_LAST];
         LocalTensor<int64_t> ci = ub[OFF_CACHEIDX].ReinterpretCast<int64_t>();
         LocalTensor<bfloat16_t> xB = ub[OFF_WORK + N_XB].ReinterpretCast<bfloat16_t>();
-        LocalTensor<bfloat16_t> gB = ub[OFF_WORK + N_GB].ReinterpretCast<bfloat16_t>();
+        LocalTensor<bfloat16_t> gB = ub[OFF_WORK + 64 * 1024].ReinterpretCast<bfloat16_t>();
         LocalTensor<bfloat16_t> oB = ub[OFF_WORK + N_OB].ReinterpretCast<bfloat16_t>();
         LocalTensor<float> rmsRows = Wf(N_RMS);
         const int32_t mCur = RowCount(row0);
@@ -3576,6 +3580,8 @@ private:
         // The rotary-only owner needs the slot map, but no KV norms.
         if (bs < hckv_) {
             RowRms(row0 + rBeg, rEnd - rBeg, 4, sum4Gm_, rmsRows, static_cast<int32_t>(hckv_), epsCkv_);
+            // Reuse gamma across all row batches of this column range.
+            DataCopy(gB, gammaCkvGm_[bs], (be < hckv_ ? be : static_cast<int32_t>(hckv_)) - bs);
             for (int32_t r = rBeg; r < rEnd; r += NRMI) {
                 const int32_t rows = (rEnd - r >= NRMI) ? NRMI : (rEnd - r);
                 BatchRms(rmsRows, r - rBeg, rows);
@@ -3586,10 +3592,9 @@ private:
                     pi.srcStride = static_cast<uint16_t>((hckv_ + dr_ - 128) * 2 / 32);
                     pi.dstStride = 0;
                     DataCopy(xB, s4Gm_[(row0 + r) * (hckv_ + dr_) + c], pi);
-                    DataCopy(gB, gammaCkvGm_[c], 128);
                     SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
                     WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-                    NormFlat(xB, gB, rmsRows, oB);
+                    NormFlat(xB, gB[c - bs], rmsRows, oB);
                     SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
                     WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
                     for (int32_t i = 0; i < rows; ++i) {
