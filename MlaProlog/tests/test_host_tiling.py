@@ -152,3 +152,42 @@ class HostTiling(unittest.TestCase):
                 input=program, text=True, check=True,
             )
             subprocess.run([binary], check=True)
+
+    def test_rope_batch_token_boundaries(self):
+        kernel = (CODE / "op_kernel/mla_prolog.h").read_text()
+        start = kernel.index("const int64_t per =", kernel.index("inline void StageMat23Aiv"))
+        stop = kernel.index("\n            } else {", start)
+        program = PREAMBLE + """
+        #include <vector>
+        int main() {
+          for (int nHeads_ = 1; nHeads_ < 128; ++nHeads_)
+          for (int t_ : {1, 7, 32, 49, 128, 257})
+          for (int aivNum_ : {32, 40, 48}) {
+            std::vector<int> seen(t_ * nHeads_);
+            int s2Gm_ = 0, queryRopeGm_ = 0, cols = 320, d_ = 256, dr_ = 64;
+            for (int aivIdx_ = 0; aivIdx_ < aivNum_; ++aivIdx_) {
+              bool initialCall = true;
+              auto RopeRows = [&](int, int64_t src, int, int64_t row, int, int heads,
+                                  int count, int, int64_t dst, int, bool init) {
+                assert(init == initialCall && count >= 1 && count <= 32);
+                initialCall = false;
+                assert(src == dst / dr_ * cols + d_);
+                for (int k = 0; k < count; ++k) {
+                  int i = dst / dr_ + k;
+                  assert(i / heads == row + k / heads);
+                  ++seen.at(i);
+                }
+              };
+        """ + kernel[start:stop] + """
+            }
+            for (int n : seen) assert(n == 1);
+          }
+        }
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "rope_batches"
+            subprocess.run(
+                ["g++", "-std=c++17", "-O2", "-x", "c++", "-", "-o", binary],
+                input=program, text=True, check=True,
+            )
+            subprocess.run([binary], check=True)

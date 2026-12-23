@@ -3711,10 +3711,14 @@ private:
                 const int64_t rowEnd = rowBeg + per < t_ ? rowBeg + per : t_;
                 const int64_t step = nHeads_ < 32 ? (32 / nHeads_) * nHeads_ : 32;
                 const int32_t nh = static_cast<int32_t>(nHeads_);
-                for (int64_t i = rowBeg * nHeads_; i < rowEnd * nHeads_; i += step) {
-                    const int64_t rem = rowEnd * nHeads_ - i;
-                    RopeRows(s2Gm_, i * cols + d_, cols, i / nHeads_, 0, nh, static_cast<int32_t>(rem < step ? rem : step),
+                for (int64_t i = rowBeg * nHeads_; i < rowEnd * nHeads_;) {
+                    // A partial group of a wide token must use only its
+                    // own trig row, even when another token follows.
+                    const int64_t rem = nh > 32 && nh % 32 != 0 ? nh - i % nh : rowEnd * nHeads_ - i;
+                    const int32_t count = static_cast<int32_t>(rem < step ? rem : step);
+                    RopeRows(s2Gm_, i * cols + d_, cols, i / nHeads_, 0, nh, count,
                              queryRopeGm_, i * dr_, dr_, i == rowBeg * nHeads_);
+                    i += count;
                 }
             } else {
                 for (int64_t i = aivIdx_; i < t_ * nHeads_; i += aivNum_) {
