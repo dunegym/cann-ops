@@ -112,12 +112,15 @@ __aicore__ inline float SqrtExact(float value)
     const int32_t e = static_cast<int32_t>(bits >> 23) - 127;
     const uint64_t mant = (bits & 0x7fffffu) | (1u << 23);
     const uint64_t num = mant << (23 + (e & 1));
-    uint64_t root = 1u << 23;
+    // For x in [1,4), the secant (x + 2) / 3 underestimates sqrt(x)
+    // by at most 5.72%. Three integer Newton steps leave at most one
+    // excess unit at 24-bit precision. Correct it before rounding.
+    uint64_t root = (static_cast<uint32_t>(num >> 23) + (2u << 23)) / 3u;
     #pragma unroll
-    for (int32_t i = 22; i >= 0; --i) {
-        const uint64_t trial = root | (1u << i);
-        root = trial * trial <= num ? trial : root;
+    for (int32_t i = 0; i < 3; ++i) {
+        root = (root + num / root) >> 1;
     }
+    root -= root * root > num;
     root += num - root * root > root;
     return FloatOf((static_cast<uint32_t>((e >> 1) + 126) << 23) + static_cast<uint32_t>(root));
 }
@@ -3375,11 +3378,16 @@ private:
         Cast(gF, gB, RoundMode::CAST_NONE, 128);
         Duplicate(vecSplit, 4097.0f, n);
         PipeBarrier<PIPE_V>();
-        Gather(gF, gF, TableU(OFF_CI), 0, n);         // gamma of every column
         Gather(vecS, rmsRows, TableU(OFF_RI), 0, n);  // rms of every row
         PipeBarrier<PIPE_V>();
         NsMlaProlog::DivideRms(xF, vecS, vecSplit, q0, qHi, qLo, dHi, dLo, prod, t, u, corr, out, n);
-        Mul(out, out, gF, n);
+        // Broadcast two 64-element halves of gamma over the batch.
+        BinaryRepeatParams gp;
+        gp.dstBlkStride = gp.src0BlkStride = gp.src1BlkStride = 1;
+        gp.dstRepStride = gp.src0RepStride = 16;
+        gp.src1RepStride = 0;
+        Mul(out, out, gF, static_cast<uint64_t>(64), static_cast<uint8_t>(NRMI), gp);
+        Mul(out[64], out[64], gF[64], static_cast<uint64_t>(64), static_cast<uint8_t>(NRMI), gp);
         PipeBarrier<PIPE_V>();
         Cast(oB, out, RoundMode::CAST_RINT, n);
         PipeBarrier<PIPE_V>();
@@ -3391,11 +3399,12 @@ private:
     {
         LocalTensor<float> sums = Wf(N_SUMS);
         const int32_t m8 = (mCur + 7) & ~7;         // UB stride of a chunk: 32-byte aligned
-        for (int32_t c = 0; c < nChunks; ++c) {
-            DataCopyPad(sums[c * m8], sumGm[static_cast<int64_t>(c) * t8_ + row0],
-                        DataCopyExtParams{1, static_cast<uint32_t>(mCur * 4), 0, 0, 0},
-                        DataCopyPadExtParams<float>{false, 0, 0, 0});
-        }
+        // One DMA for the owned rows of all chunks. GM strides use
+        // bytes, while each UB destination is padded to a 32-byte block.
+        DataCopyPad(sums, sumGm[row0],
+                    DataCopyExtParams{static_cast<uint16_t>(nChunks), static_cast<uint32_t>(mCur * 4),
+                                      static_cast<uint32_t>((t8_ - mCur) * 4), 0, 0},
+                    DataCopyPadExtParams<float>{false, 0, 0, 0});
         SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
         for (int32_t r = 0; r < mCur; ++r) {
@@ -3436,10 +3445,10 @@ private:
         LocalTensor<bfloat16_t> gB = ub[OFF_WORK + N_GB].ReinterpretCast<bfloat16_t>();
         LocalTensor<bfloat16_t> oB = ub[OFF_WORK + N_OB].ReinterpretCast<bfloat16_t>();
         LocalTensor<float> rmsRows = Wf(N_RMS);
-        RowRms(row0, mCur, 16, sum1Gm_, rmsRows, static_cast<int32_t>(hcq_), epsCq_);
+        RowRms(row0 + rBeg, rEnd - rBeg, 16, sum1Gm_, rmsRows, static_cast<int32_t>(hcq_), epsCq_);
         for (int32_t r = rBeg; r < rEnd; r += NRMI) {
             const int32_t rows = (rEnd - r >= NRMI) ? NRMI : (rEnd - r);
-            BatchRms(rmsRows, r, rows);
+            BatchRms(rmsRows, r - rBeg, rows);
             for (int32_t c = c0; c < cEnd; c += 96) {
                 DataCopyParams pi;
                 pi.blockCount = static_cast<uint16_t>(rows);
@@ -3559,37 +3568,40 @@ private:
             }
             last.SetValue(r, static_cast<uint8_t>(free ? 1 : 0));
         }
-        RowRms(row0, mCur, 4, sum4Gm_, rmsRows, static_cast<int32_t>(hckv_), epsCkv_);
-        for (int32_t r = rBeg; r < rEnd; r += NRMI) {
-            const int32_t rows = (rEnd - r >= NRMI) ? NRMI : (rEnd - r);
-            BatchRms(rmsRows, r, rows);
-            for (int32_t c = bs; c < be && c < static_cast<int32_t>(hckv_); c += 128) {
-                DataCopyParams pi;
-                pi.blockCount = static_cast<uint16_t>(rows);
-                pi.blockLen = static_cast<uint16_t>(128 * 2 / 32);
-                pi.srcStride = static_cast<uint16_t>((hckv_ + dr_ - 128) * 2 / 32);
-                pi.dstStride = 0;
-                DataCopy(xB, s4Gm_[(row0 + r) * (hckv_ + dr_) + c], pi);
-                DataCopy(gB, gammaCkvGm_[c], 128);
-                SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
-                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-                NormFlat(xB, gB, rmsRows, oB);
-                SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
-                WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-                for (int32_t i = 0; i < rows; ++i) {
-                    if (last.GetValue(r + i) == 0) {
-                        continue;
+        // The rotary-only owner needs the slot map, but no KV norms.
+        if (bs < hckv_) {
+            RowRms(row0 + rBeg, rEnd - rBeg, 4, sum4Gm_, rmsRows, static_cast<int32_t>(hckv_), epsCkv_);
+            for (int32_t r = rBeg; r < rEnd; r += NRMI) {
+                const int32_t rows = (rEnd - r >= NRMI) ? NRMI : (rEnd - r);
+                BatchRms(rmsRows, r - rBeg, rows);
+                for (int32_t c = bs; c < be && c < static_cast<int32_t>(hckv_); c += 128) {
+                    DataCopyParams pi;
+                    pi.blockCount = static_cast<uint16_t>(rows);
+                    pi.blockLen = static_cast<uint16_t>(128 * 2 / 32);
+                    pi.srcStride = static_cast<uint16_t>((hckv_ + dr_ - 128) * 2 / 32);
+                    pi.dstStride = 0;
+                    DataCopy(xB, s4Gm_[(row0 + r) * (hckv_ + dr_) + c], pi);
+                    DataCopy(gB, gammaCkvGm_[c], 128);
+                    SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                    WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                    NormFlat(xB, gB, rmsRows, oB);
+                    SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                    WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                    for (int32_t i = 0; i < rows; ++i) {
+                        if (last.GetValue(r + i) == 0) {
+                            continue;
+                        }
+                        const int64_t slot = ci.GetValue(r + i);
+                        DataCopy(kvCacheOutGm_[slot * hckv_ + c], oB[i * 128], 128);
                     }
-                    const int64_t slot = ci.GetValue(r + i);
-                    DataCopy(kvCacheOutGm_[slot * hckv_ + c], oB[i * 128], 128);
+                    SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
+                    WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+                    // the norms own this event id: ids 0 / 1 carry the rescan's "buffer free" flags, which are still raised
+                    // when a norm starts, and a wait that such a leftover satisfies lets the next column block's loads run
+                    // while NormFlat still reads xB (the first block of every two-block task came out wrong)
+                    SetFlag<HardEvent::V_MTE2>(EVENT_ID2);
+                    WaitFlag<HardEvent::V_MTE2>(EVENT_ID2);
                 }
-                SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
-                WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
-                // the norms own this event id: ids 0 / 1 carry the rescan's "buffer free" flags, which are still raised
-                // when a norm starts, and a wait that such a leftover satisfies lets the next column block's loads run
-                // while NormFlat still reads xB (the first block of every two-block task came out wrong)
-                SetFlag<HardEvent::V_MTE2>(EVENT_ID2);
-                WaitFlag<HardEvent::V_MTE2>(EVENT_ID2);
             }
         }
         if (cb + 1 == c4Blocks_) {

@@ -10,6 +10,33 @@ def blocks(t, limit=96):
 
 
 class CacheSchedule(unittest.TestCase):
+    def test_owned_rms_dma_and_batches(self):
+        for count in range(1, 97):
+            half = (count + 1) // 2
+            for chunks in (4, 16):
+                origin = 96
+                pitch = (origin + count + 7) // 8 * 8
+                seen = []
+                for begin, end in ((0, half), (half, count)):
+                    if begin == end:
+                        continue
+                    rows = end - begin
+                    stride = (rows + 7) // 8 * 8
+                    self.assertLessEqual(stride * chunks * 4, 6 * 1024)
+                    gap = (pitch - rows) * 4
+                    src = (origin + begin) * 4
+                    for chunk in range(chunks):
+                        self.assertEqual(src // 4, chunk * pitch + origin + begin)
+                        self.assertLessEqual(src // 4 + rows, (chunk + 1) * pitch)
+                        src += rows * 4 + gap
+                    # BatchRms moves each slice to the front of the same UB vector.
+                    rms = list(range(begin, end))
+                    for r in range(begin, end, 8):
+                        n = min(8, end - r)
+                        rms[:n] = rms[r - begin:r - begin + n]
+                        seen.extend(rms[:n])
+                self.assertEqual(seen, list(range(count)))
+
     def test_short_projection_dma(self):
         for rows in range(5, 9):
             depth = 128
