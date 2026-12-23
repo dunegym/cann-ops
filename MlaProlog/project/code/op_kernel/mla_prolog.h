@@ -1773,7 +1773,7 @@ private:
     __aicore__ inline void CubeTile(
         const GlobalTensor<bfloat16_t>& aGm, int64_t aBase, int64_t lda,
         const GlobalTensor<bfloat16_t>& bGm, int64_t bBase, int64_t ldb,
-        int32_t mCur, int32_t wSub, int32_t kTotal, int32_t stripW, int64_t queryOffset = -1, int64_t s2Offset = -1)
+        int32_t mCur, int32_t wSub, int32_t kTotal, int32_t stripW, int64_t queryOffset = -1, int64_t s2Offset = -1, bool kvOutput = false)
     {
         const int32_t mPad = (mCur + 15) & ~15;
         const int32_t m1 = mPad >> 4;
@@ -1951,9 +1951,13 @@ private:
             fp.nSize = static_cast<uint16_t>(wSub);
             fp.mSize = static_cast<uint16_t>(mCur);
             fp.srcStride = static_cast<uint32_t>(mPad);
-            fp.dstStride = static_cast<uint32_t>(cols2_);
+            fp.dstStride = static_cast<uint32_t>(kvOutput ? hckv_ + dr_ : cols2_);
             fp.quantPre = QuantMode_t::F322BF16;
-            Fixpipe<bfloat16_t, float, CFG_ROW_MAJOR>(s2Gm_[s2Offset], l0cR, fp);
+            if (kvOutput) {
+                Fixpipe<bfloat16_t, float, CFG_ROW_MAJOR>(s4Gm_[s2Offset], l0cR, fp);
+            } else {
+                Fixpipe<bfloat16_t, float, CFG_ROW_MAJOR>(s2Gm_[s2Offset], l0cR, fp);
+            }
             qCO1_.FreeTensor(l0cR);
             return;
         }
@@ -2228,6 +2232,16 @@ private:
             int32_t bs = 0;
             int32_t be = 0;
             Mat4Block(cb, bs, be);
+            if (DirectS2()) {
+                if (!countOnly_) {
+                    for (int32_t c = bs; c < be; c += 128) {
+                        const int32_t width = be - c < 128 ? be - c : 128;
+                        CubeTile(tokenXGm_, row0 * he_, he_, wDkvKrGm_, c, cols, mCur, width,
+                                 static_cast<int32_t>(he_), strip4_, -1, row0 * cols + c, true);
+                    }
+                }
+                continue;
+            }
             int32_t c = bs;
             while (c < be) {
                 if (be - c >= 128) {
@@ -2242,6 +2256,9 @@ private:
                     c += cols - c;
                 }
             }
+        }
+        if (DirectS2() && !countOnly_) {
+            SignalVecAiv(readyId_);
         }
     }
 
@@ -3259,6 +3276,9 @@ private:
 
     __aicore__ inline void StageMat4Aiv()
     {
+        if (DirectS2()) {
+            CrossCoreWaitFlag(readyId_);
+        }
         const int32_t cols = static_cast<int32_t>(hckv_ + dr_);
         const int32_t tasks = nR_ * c4Blocks_;
         for (int32_t task = FirstKVTask(aicOfAiv_); task < tasks; task += P_) {
@@ -3271,6 +3291,26 @@ private:
             int32_t bs = 0;
             int32_t be = 0;
             Mat4Block(cb, bs, be);
+            if (DirectS2()) {
+                // The 64-column rotary tail needs no RMS reduction.
+                LocalTensor<bfloat16_t> img = Ub()[OFF_IMG0].ReinterpretCast<bfloat16_t>();
+                LocalTensor<float> sums = Wf(W_SUM);
+                for (int32_t c = bs + subId_ * 128; c + 128 <= be; c += 256) {
+                    PipeBarrier<PIPE_ALL>();
+                    DataCopyParams cp;
+                    cp.blockCount = static_cast<uint16_t>(mCur);
+                    cp.blockLen = 8;
+                    cp.srcStride = static_cast<uint16_t>((cols - 128) / 16);
+                    cp.dstStride = 0;
+                    DataCopy(img, s4Gm_[row0 * cols + c], cp);
+                    PipeBarrier<PIPE_ALL>();
+                    ChunkSum(img, mCur, 128, sums);
+                    PipeBarrier<PIPE_ALL>();
+                    DataCopyPad(sum4Gm_[static_cast<int64_t>(c / 128) * t8_ + row0], sums,
+                                DataCopyExtParams{1, static_cast<uint32_t>(mCur * 4), 0, 0, 0});
+                }
+                continue;
+            }
             int32_t c = bs;
             while (c < be) {
                 if (be - c >= 128) {
@@ -3523,7 +3563,7 @@ private:
         for (int32_t r = rBeg; r < rEnd; r += NRMI) {
             const int32_t rows = (rEnd - r >= NRMI) ? NRMI : (rEnd - r);
             BatchRms(rmsRows, r, rows);
-            for (int32_t c = bs; c < static_cast<int32_t>(hckv_); c += 128) {
+            for (int32_t c = bs; c < be && c < static_cast<int32_t>(hckv_); c += 128) {
                 DataCopyParams pi;
                 pi.blockCount = static_cast<uint16_t>(rows);
                 pi.blockLen = static_cast<uint16_t>(128 * 2 / 32);

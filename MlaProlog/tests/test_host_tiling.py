@@ -115,3 +115,40 @@ class HostTiling(unittest.TestCase):
                 input=program, text=True, check=True,
             )
             subprocess.run([binary], check=True)
+
+    def test_kv_column_ownership(self):
+        """Compile the kernel partitioner and production normalization loop bounds."""
+        kernel = (CODE / "op_kernel/mla_prolog.h").read_text()
+        start = kernel.index("inline void Mat4Block(")
+        partition = kernel[start:kernel.index("\n    }", start) + 6].replace(") const", ")")
+        norm = kernel.index("inline void Norm2Block(")
+        start = kernel.index("for (int32_t c = bs;", norm)
+        loop = kernel[start:kernel.index("{", start)]
+        program = PREAMBLE + """
+        constexpr int64_t hckv_ = 512, dr_ = 64;
+        int32_t c4Blocks_;
+        """ + partition + """
+        int main() {
+            for (int count : {1, 2, 4, 5}) {
+                c4Blocks_ = count;
+                int owners[4] = {};
+                for (int cb = 0; cb < count; ++cb) {
+                    int32_t bs, be;
+                    Mat4Block(cb, bs, be);
+                    """ + loop + """ {
+                        assert(c >= 0 && c % 128 == 0 && c + 128 <= hckv_);
+                        assert(c >= bs && c + 128 <= be);
+                        ++owners[c / 128];
+                    }
+                }
+                for (int n : owners) assert(n == 1);
+            }
+        }
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "kv_ownership"
+            subprocess.run(
+                ["g++", "-std=c++17", "-O2", "-x", "c++", "-", "-o", binary],
+                input=program, text=True, check=True,
+            )
+            subprocess.run([binary], check=True)
