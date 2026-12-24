@@ -219,7 +219,7 @@ static ge::graphStatus MlaPrologTilingFunc(gert::TilingContext* context)
         tiling->nSub3 = static_cast<int32_t>(nSubWide);
         tiling->strip3 = 32;
         tiling->fixMode = static_cast<int32_t>(0);
-        tiling->stopLevel = static_cast<int32_t>(0);     // probe: stop after stage n
+        tiling->stopLevel = static_cast<int32_t>(0);   // probe: stop after stage n
         tiling->noPeer = static_cast<int32_t>(0);      // probe: no barrier between sub-blocks
         tiling->sigMode = static_cast<int32_t>(ringDepth < 4 ? 7 : 6);        // probe: how READY is raised (6 = FreeTensor + PipeBarrier + PIPE_FIX)
         tiling->aivDelay = static_cast<int32_t>(0);      // probe: vector cores spin before stage 1
@@ -235,7 +235,7 @@ static ge::graphStatus MlaPrologTilingFunc(gert::TilingContext* context)
         tiling->noWalk = static_cast<int32_t>(0);          // probe: no counting walk
         tiling->flagIds = static_cast<int32_t>(0);        // probe: hybrid flag ids
         tiling->noImgEv = static_cast<int32_t>(0);       // probe: no image MTE3_V events
-        tiling->traceMax = static_cast<int32_t>(0);       // probe: trace entries per core
+        tiling->traceMax = static_cast<int32_t>(0);   // probe: trace entries per core
         tiling->replayBar = static_cast<int32_t>(3);      // probe: barriers per rescan step
         tiling->replayF32 = static_cast<int32_t>(1);   // probe: 0 = gather from bf16 chunks
         tiling->oneAic = static_cast<int32_t>(0);        // probe: only cube core 0 sends
@@ -248,10 +248,17 @@ static ge::graphStatus MlaPrologTilingFunc(gert::TilingContext* context)
         tiling->band2 = static_cast<float>(0.0);      // K = Hcq: measured max 3.3e-6
         double b3 = 0.0;        // K = D: maxima 2.4e-7 / 4.8e-7 / 9.5e-7
         tiling->band3 = static_cast<float>(b3);
+        tiling->rknob = static_cast<int32_t>(161);
 
         size_t* currentWorkspace = context->GetWorkspaceSizes(1);
         OP_CHECK_NULL_WITH_CONTEXT(context, currentWorkspace);
         tiling->trace = static_cast<int32_t>(0);
+        if (tiling->trace != 0 && tiling->fxInWs == 0) {
+            tiling->offTrace = 0;
+            if (currentWorkspace[0] < 65536) {
+                currentWorkspace[0] = 65536;
+            }
+        }
         if (tiling->fxInWs != 0) {
             // the arena starts at offset 0 of the declared 16 MiB + arena workspace (as in the exact vector kernel):
             // stores at +16 MiB of such an allocation fault on the device (IOVA window granularity, see notes)

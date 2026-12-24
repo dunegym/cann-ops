@@ -1299,7 +1299,7 @@ constexpr int32_t OFF_IMG1 = OFF_IMG0 + IMG_BYTES;
 constexpr int32_t OFF_WORK = 88 * 1024;         // scratch shared by the scan, the rescan and the norms (72 KB)
 constexpr int32_t WORK_BYTES = 72 * 1024;
 constexpr int32_t OFF_FLAGS = 160 * 1024;       // barrier slots of all vector cores + own value
-constexpr int32_t UB_BYTES = 164 * 1024;
+constexpr int32_t UB_BYTES = 188 * 1024;   // development (q03): 24 KB of rescan tables behind the layout
 
 // scratch inside WORK (bytes): shared by the band scan, the rescan and the norms, which never overlap in time
 constexpr int32_t W_PIECE = 0;                  // [RMAX][32] fp32 strip
@@ -1477,6 +1477,7 @@ public:
         rbMode_ = tiling->replayBar;
         useF32_ = tiling->replayF32;
         traceMax_ = tiling->traceMax;
+        rk_ = tiling->rknob;
         oneAic_ = tiling->oneAic != 0;
         bandB0_ = tiling->bandB0;
         bandV0_ = tiling->bandV0;
@@ -2906,6 +2907,13 @@ private:
         if (laneN_ == 0) {
             return;
         }
+        Trace(0xC100, static_cast<uint32_t>(laneN_));
+        if (useF32_ && InterleavePass(kTotal)) {      // development (MLA_B_RK): the panel chains side by side
+            ReplayPanelsI<7>(aGm, aBase, lda, bGm, bBase, ldb, w, img);
+            Trace(0xC200, 0);
+            PipeBarrier<PIPE_ALL>();
+            return;
+        }
         const int32_t nGroups = (laneN_ + 63) / 64;
         LocalTensor<uint32_t> laneRow = Wu(W_LANES);
         LocalTensor<uint32_t> laneCol = Wu(W_LANES + LANES_CAP * 4);
@@ -2955,6 +2963,324 @@ private:
         }
         laneN_ = 0;
         PipeBarrier<PIPE_ALL>();
+    }
+
+    // =====================================================================================
+    // AIV: rescan with the panel chains interleaved (development knob MLA_B_RK bit 0)
+    // =====================================================================================
+    // NP = kTotal / 1024 panel chains advance together: k step j of every panel is one MulAddDst over NP * LP lanes
+    // (lane p * LP + l: panel p, lane l; LP = the lanes of the group padded to 8), so the dependent steps of one
+    // chain are NP instructions apart on the vector pipe.  Every operation of a panel is the old one (zero start, one
+    // MulAddDst per k, the panel sums folded in k order), so the result is bit-identical to ReplayChunksF.
+    // The operands are the flagged lanes only: R distinct rows of A, C distinct 16-column blocks of B.  Iteration i
+    // covers k window i of WB values in every panel; the rows of A are loaded WA values at a time (WA a multiple of
+    // WB); every ST-step batch gathers the operands of its steps as bf16 and casts them once.  The lanes of a pass run
+    // in groups of at most 64.
+    //   rk_ & 1       the pass is used (kTotal = 7 * 1024)
+    //   rk_ >> 1 & 7  WB forced: 1..5 = 16 / 32 / 64 / 128 / 256 (0 = the largest that fits)
+    //   rk_ & 16      B rows as wide as the span from the first to the last flagged block
+    //   rk_ & 32      no PipeBarrier between the MulAddDst steps of a batch
+    //   rk_ & 64      one MulAddDst per panel and step
+    //   rk_ & 128     two B chunk buffers: the MTE2 loads of iteration i + 1 overlap the steps of iteration i
+    //   rk_ & 256     with two buffers possible, still prefer one with the larger WB
+    //   rk_ & 512     narrow B rows whatever the number of flagged blocks (default: wide from three on)
+    // UB: from OFF_WORK the B chunks [NP][C][WB][16] bf16 (or [NP][WB][span * 16]), one or two behind each other,
+    // then the A chunk [NP][R][WA] bf16, up to 60 KB; behind the kernel's own layout (164 KB): the two gather tables
+    // of a batch (NP * ST * LP int32 each), the gathered bf16 values and their fp32 images, the panel sums S [NP][LP],
+    // the folded sums [LP] and the lane maps.
+
+    // iteration i: the column blocks of B for k window i of every panel into buffer `par`, and every K iterations
+    // the rows of A for WA values; raises MTE2_V when all of it has landed
+    template <int32_t NP>
+    __aicore__ inline void CopyLanesI(const GlobalTensor<bfloat16_t>& aGm, int64_t aBase, int64_t lda,
+                                      const GlobalTensor<bfloat16_t>& bGm, int64_t bBase, int64_t ldb,
+                                      const LocalTensor<bfloat16_t>& aB, const LocalTensor<bfloat16_t>& bB,
+                                      const int32_t* rows, const int32_t* blks, int32_t R, int32_t C, int32_t WA,
+                                      int32_t K, int32_t WB, int32_t SB, int32_t rbTot, int32_t span, int32_t bmin,
+                                      int32_t par, int32_t i, bool wait)
+    {
+        if (wait) {                                  // hold the MTE2 pipe until the vector pipe is done with the buffer
+            WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        }
+        const int32_t k0 = i * WB;
+        if (i % K == 0) {                            // the rows of A for the next K iterations
+            for (int32_t p = 0; p < NP; ++p) {
+                const int64_t kA = aBase + static_cast<int64_t>(p) * 1024 + k0;
+                for (int32_t r = 0; r < R; ++r) {
+                    DataCopy(aB[(p * R + r) * WA], aGm[kA + static_cast<int64_t>(rows[r]) * lda], WA);
+                }
+            }
+        }
+        const bool wide = span > 1;
+        DataCopyParams pbN;                          // narrow: one 16-column block per k value
+        pbN.blockCount = static_cast<uint16_t>(WB);
+        pbN.blockLen = 1;
+        pbN.srcStride = static_cast<uint16_t>(ldb / 16 - 1);
+        pbN.dstStride = 0;
+        DataCopyParams pbW;                          // wide: the span of the flagged blocks
+        pbW.blockCount = static_cast<uint16_t>(WB);
+        pbW.blockLen = static_cast<uint16_t>(span);
+        pbW.srcStride = static_cast<uint16_t>(ldb / 16 - span);
+        pbW.dstStride = 0;
+        for (int32_t p = 0; p < NP; ++p) {
+            const int64_t kB = static_cast<int64_t>(p * 1024 + k0) * ldb;   // blks / bmin are absolute columns
+            if (wide) {
+                DataCopy(bB[par * SB / 2 + p * WB * span * 16], bGm[kB + bmin * 16], pbW);
+            } else {
+                for (int32_t c = 0; c < C; ++c) {
+                    DataCopy(bB[par * SB / 2 + (p * C + c) * WB * 16], bGm[kB + blks[c] * 16], pbN);
+                }
+            }
+        }
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    }
+
+    template <int32_t NP>
+    __aicore__ inline void ReplayLanesI(const GlobalTensor<bfloat16_t>& aGm, int64_t aBase, int64_t lda,
+                                        const GlobalTensor<bfloat16_t>& bGm, int64_t bBase, int64_t ldb, int32_t w,
+                                        const LocalTensor<uint16_t>& img, int32_t lb, int32_t L)
+    {
+        constexpr int32_t Q = 1024;                  // k per panel
+        LocalTensor<uint8_t> base = Ub()[OFF_WORK];
+        LocalTensor<uint32_t> laneRow = Wu(W_LANES);
+        LocalTensor<uint32_t> laneCol = Wu(W_LANES + LANES_CAP * 4);
+        const int32_t LP = (L + 7) & ~7;
+        // the distinct rows and 16-column blocks of the group's lanes
+        int32_t rows[64];
+        int32_t blks[64];
+        int32_t R = 0;
+        int32_t C = 0;
+        for (int32_t l = 0; l < L; ++l) {
+            const int32_t r = static_cast<int32_t>(laneRow.GetValue(lb + l));
+            const int32_t b = static_cast<int32_t>((bBase + static_cast<int64_t>(laneCol.GetValue(lb + l))) >> 4);
+            int32_t i = 0;
+            while (i < R && rows[i] != r) {
+                ++i;
+            }
+            if (i == R) {
+                rows[R] = r;
+                R = i + 1;
+            }
+            i = 0;
+            while (i < C && blks[i] != b) {
+                ++i;
+            }
+            if (i == C) {
+                blks[C] = b;
+                C = i + 1;
+            }
+        }
+        int32_t bmin = blks[0];
+        int32_t bmax = blks[0];
+        for (int32_t c = 0; c < C; ++c) {
+            bmin = blks[c] < bmin ? blks[c] : bmin;
+            bmax = blks[c] > bmax ? blks[c] : bmax;
+        }
+        // B rows: the flagged blocks (narrow), or the span from the first to the last of them (wide)
+        const bool wide = ((rk_ & 16) != 0) || (((rk_ & 512) == 0) && C >= 3);
+        const int32_t span = wide ? (bmax - bmin + 1) : 1;
+        const int32_t rbTot = wide ? span * 32 : C * 32;   // bytes of B per k value and panel
+        const int32_t rbRow = wide ? span * 32 : 32;       // bytes of B per k value and column block
+        // WA (k of A per load), WB (k per iteration), ST (k per gather batch) and one or two B buffers: the largest
+        // that fits (B then A in front of the lane lists, the tables behind the kernel's layout); two B buffers
+        // first unless rk_ & 256
+        const int32_t sel = (rk_ >> 1) & 7;
+        const int32_t forced = sel != 0 ? (16 << (sel - 1)) : 0;
+        const bool dbOn = (rk_ & 128) != 0;
+        int32_t cand[2];
+        cand[0] = (dbOn && (rk_ & 256) == 0) ? 2 : 1;
+        cand[1] = dbOn ? (cand[0] == 2 ? 1 : 2) : 1;
+        int32_t WA = 0;
+        int32_t WB = 0;
+        int32_t ST = 0;
+        int32_t nPar = 0;
+        for (int32_t t = 0; t < 2 && WB == 0; ++t) {
+            const int32_t pn = cand[t];
+            for (int32_t wb = forced != 0 ? forced : 64; wb >= 16; wb >>= 1) {
+                for (int32_t wa = forced != 0 ? forced : 256; wa >= wb; wa >>= 1) {
+                    for (int32_t sc = wb < 8 ? wb : 8; sc >= 1; sc >>= 1) {
+                        const int32_t tb = (NP * sc * LP * 4 + 63) & ~63;
+                        if (pn * NP * wb * rbTot + NP * R * wa * 2 <= 60 * 1024 &&
+                            5 * tb + (NP + 1) * LP * 4 + 512 <= 24 * 1024) {
+                            WA = wa;
+                            WB = wb;
+                            ST = sc;
+                            nPar = pn;
+                            break;
+                        }
+                    }
+                    if (WB != 0) {
+                        break;
+                    }
+                }
+                if (WB != 0) {
+                    break;
+                }
+            }
+        }
+        if (WB == 0) {                               // the forced width fits nowhere: free choice, one B buffer
+            nPar = 1;
+            for (int32_t wb = 64; wb >= 16 && WB == 0; wb >>= 1) {
+                for (int32_t wa = 256; wa >= wb; wa >>= 1) {
+                    for (int32_t sc = wb < 8 ? wb : 8; sc >= 1; sc >>= 1) {
+                        const int32_t tb = (NP * sc * LP * 4 + 63) & ~63;
+                        if (NP * wb * rbTot + NP * R * wa * 2 <= 60 * 1024 &&
+                            5 * tb + (NP + 1) * LP * 4 + 512 <= 24 * 1024) {
+                            WA = wa;
+                            WB = wb;
+                            ST = sc;
+                            break;
+                        }
+                    }
+                    if (WB != 0) {
+                        break;
+                    }
+                }
+            }
+        }
+        const int32_t K = WA / WB;                   // iterations per load of A
+        Trace(0xC300, static_cast<uint32_t>(R * 16 + C));
+        Trace(0xC400, static_cast<uint32_t>(wide * 64 + (nPar - 1) * 32 + ST * 4 + (WB >= 64 ? 3 : WB / 16 - 1)));
+        const int32_t SA = NP * R * WA * 2;
+        const int32_t SB = NP * WB * rbTot;
+        const int32_t TB = (NP * ST * LP * 4 + 63) & ~63;   // a batch table / buffer (64-byte units keep gB aligned)
+        LocalTensor<bfloat16_t> bB = base.ReinterpretCast<bfloat16_t>();
+        LocalTensor<bfloat16_t> aB = base[nPar * SB].ReinterpretCast<bfloat16_t>();
+        LocalTensor<uint8_t> top = Ub()[164 * 1024];
+        LocalTensor<int32_t> tA = top.ReinterpretCast<int32_t>();
+        LocalTensor<int32_t> tB = top[TB].ReinterpretCast<int32_t>();
+        LocalTensor<bfloat16_t> gA = top[2 * TB].ReinterpretCast<bfloat16_t>();
+        LocalTensor<bfloat16_t> gB = top[2 * TB + TB / 2].ReinterpretCast<bfloat16_t>();
+        LocalTensor<float> fA = top[3 * TB].ReinterpretCast<float>();
+        LocalTensor<float> fB = top[4 * TB].ReinterpretCast<float>();
+        LocalTensor<float> sV = top[5 * TB].ReinterpretCast<float>();
+        LocalTensor<float> acc = top[5 * TB + NP * LP * 4].ReinterpretCast<float>();
+        LocalTensor<int32_t> lvecA = top[5 * TB + (NP + 1) * LP * 4].ReinterpretCast<int32_t>();
+        LocalTensor<int32_t> lvecB = top[5 * TB + (NP + 1) * LP * 4 + 256].ReinterpretCast<int32_t>();
+        for (int32_t l = 0; l < LP; ++l) {
+            if (l >= L) {
+                lvecA.SetValue(l, 0);
+                lvecB.SetValue(l, 0);
+                continue;
+            }
+            const int32_t r = static_cast<int32_t>(laneRow.GetValue(lb + l));
+            const int32_t c = static_cast<int32_t>(bBase + static_cast<int64_t>(laneCol.GetValue(lb + l)));
+            int32_t i = 0;
+            while (rows[i] != r) {
+                ++i;
+            }
+            lvecA.SetValue(l, i * WA * 2);
+            i = 0;
+            while (blks[i] != (c >> 4)) {
+                ++i;
+            }
+            lvecB.SetValue(l, (wide ? (blks[i] - bmin) * 32 : i * WB * 32) + (c & 15) * 2);
+        }
+        PipeBarrier<PIPE_ALL>();
+        // gather tables of one batch, entry (j, p, l) at (j * NP + p) * LP + l
+        for (int32_t q = 0; q < NP * ST; ++q) {
+            const int32_t pj = q % NP;
+            const int32_t j = q / NP;
+            Adds(tA[q * LP], lvecA, pj * (R * WA * 2) + j * 2, LP);
+            Adds(tB[q * LP], lvecB, pj * (WB * rbTot) + j * rbRow, LP);
+        }
+        PipeBarrier<PIPE_V>();
+        Duplicate(sV, 0.0f, NP * LP);
+        Duplicate(acc, 0.0f, LP);
+        PipeBarrier<PIPE_V>();
+        const bool noBar = (rk_ & 32) != 0;
+        const bool perPanel = (rk_ & 64) != 0;
+        const int32_t pieces = (NP * LP + 63) >> 6;
+        const int32_t nB = NP * ST * LP;
+        const int32_t nL = NP * LP;
+        const int32_t nIt = Q / WB;
+        const int32_t nSb = WB / ST;
+        const int32_t dbl = nPar - 1;                // 1 = two B chunk buffers
+        if (lb != 0) {                               // the raise the previous group left outstanding
+            WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        }
+        CopyLanesI<NP>(aGm, aBase, lda, bGm, bBase, ldb, aB, bB, rows, blks, R, C, WA, K, WB, SB, rbTot, span, bmin, 0,
+                       0, false);
+        for (int32_t i = 0; i < nIt; ++i) {
+            const int32_t par = dbl != 0 ? (i & 1) : 0;
+            const int32_t aBaseI = (i % K) * WB * 2; // k of this iteration inside the A window
+            WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            for (int32_t sb = 0; sb < nSb; ++sb) {
+                const int32_t j0 = sb * ST;
+                // the table holds one batch; the k of the iteration is the gather's base address
+                Gather(gB, bB, tB.ReinterpretCast<uint32_t>(), static_cast<uint32_t>(par * SB + j0 * rbRow), nB);
+                Gather(gA, aB, tA.ReinterpretCast<uint32_t>(), static_cast<uint32_t>(aBaseI + j0 * 2), nB);
+                Cast(fB, gB, RoundMode::CAST_NONE, nB);
+                Cast(fA, gA, RoundMode::CAST_NONE, nB);
+                if (sb + 1 == nSb) {                 // the chunks of this iteration are free behind the casts
+                    SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+                }
+                PipeBarrier<PIPE_V>();
+                for (int32_t j = 0; j < ST; ++j) {
+                    if (sb + 1 == nSb && dbl != 0 && j == (ST >> 1) && i + 1 < nIt) {
+                        CopyLanesI<NP>(aGm, aBase, lda, bGm, bBase, ldb, aB, bB, rows, blks, R, C, WA, K, WB, SB, rbTot,
+                                       span, bmin, par ^ 1, i + 1, true);
+                    }
+                    if (perPanel) {
+                        for (int32_t p = 0; p < NP; ++p) {
+                            MulAddDst(sV[p * LP], fA[(j * NP + p) * LP], fB[(j * NP + p) * LP], LP);
+                            if (!noBar) {
+                                PipeBarrier<PIPE_V>();
+                            }
+                        }
+                    } else {
+                        for (int32_t pc = 0; pc < pieces; ++pc) {
+                            const int32_t off = j * nL + pc * 64;
+                            const int32_t cnt = nL - pc * 64 < 64 ? nL - pc * 64 : 64;
+                            MulAddDst(sV[pc * 64], fA[off], fB[off], cnt);
+                            if (!noBar) {
+                                PipeBarrier<PIPE_V>();
+                            }
+                        }
+                    }
+                }
+                if (noBar) {
+                    PipeBarrier<PIPE_V>();
+                }
+            }
+            if (dbl == 0 && i + 1 < nIt) {
+                CopyLanesI<NP>(aGm, aBase, lda, bGm, bBase, ldb, aB, bB, rows, blks, R, C, WA, K, WB, SB, rbTot, span,
+                               bmin, 0, i + 1, true);
+            }
+        }
+        // the panel sums in k order, then the fix-up of the image (one V_MTE2 raise of the last iteration is still
+        // outstanding: it is the strip's "vector pipe is done" flag the caller accounts for)
+        for (int32_t p = 0; p < NP; ++p) {
+            PipeBarrier<PIPE_V>();
+            Add(acc, acc, sV[p * LP], LP);
+        }
+        PipeBarrier<PIPE_ALL>();
+        for (int32_t l = 0; l < L; ++l) {
+            const float v = acc.GetValue(l);
+            img.SetValue(laneRow.GetValue(lb + l) * w + laneCol.GetValue(lb + l), static_cast<uint16_t>(Bf16Bits(v)));
+        }
+        PipeBarrier<PIPE_ALL>();
+    }
+
+    template <int32_t NP>
+    __aicore__ inline void ReplayPanelsI(const GlobalTensor<bfloat16_t>& aGm, int64_t aBase, int64_t lda,
+                                         const GlobalTensor<bfloat16_t>& bGm, int64_t bBase, int64_t ldb, int32_t w,
+                                         const LocalTensor<uint16_t>& img)
+    {
+        --pendVm_[0];                                 // the strip's "vector pipe is done" flag (or the one of Init)
+        WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        const int32_t n = laneN_;
+        for (int32_t lb = 0; lb < n; lb += 64) {
+            const int32_t L = n - lb < 64 ? n - lb : 64;
+            ReplayLanesI<NP>(aGm, aBase, lda, bGm, bBase, ldb, w, img, lb, L);
+        }
+        laneN_ = 0;
+        ++pendVm_[0];
+    }
+
+    __aicore__ inline bool InterleavePass(int32_t kTotal) const
+    {
+        return (rk_ & 1) != 0 && kTotal == 7 * 1024;
     }
 
     // the band elements of the strip element range [first, n) as lanes; returns the first element of the next call
@@ -4387,6 +4713,7 @@ private:
     int32_t ringDepth_ = 1;
     int64_t ringStride_ = 0;
     bool separateKV_ = false;
+    int32_t rk_ = 0;                         // development (MLA_B_RK)
     bool expand_ = false;
     GM_ADDR ringA_ = nullptr;          // ring of core c: below ringSplit_ ringA_ + c * block, else
     GM_ADDR ringB_ = nullptr;          // ringB_ + (c - ringSplit_) * block, block = ringDepth_ * ringStride_

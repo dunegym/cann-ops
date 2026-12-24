@@ -93,6 +93,7 @@ struct MlaPrologTilingData {
     int32_t replayBar = 3;      // probe: barriers per rescan step (MLA_FX_RB)
     int32_t trace = 0;           // probe: 1 = cores write progress codes to the end of the workspace
     int64_t offTrace = 0;        // byte offset of the progress trace from the workspace base
+    int32_t rknob = 0;          // development: variants of the rescan pass (MLA_B_RK)
 };
 
 #endif
