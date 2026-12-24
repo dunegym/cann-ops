@@ -1,0 +1,79 @@
+diff --git a/project/code/op_kernel/mla_prolog.h b/project/code/op_kernel/mla_prolog.h
+index 8897ef8..1c1d44f 100644
+--- a/project/code/op_kernel/mla_prolog.h
++++ b/project/code/op_kernel/mla_prolog.h
+@@ -1986,7 +1986,12 @@ private:
+             fp.mSize = static_cast<uint16_t>(mCur);
+             fp.srcStride = static_cast<uint32_t>(mPad);
+             fp.dstStride = static_cast<uint32_t>(stripW);
+-            if (stopLevel_ == 13) {                // probe: the bf16 mode the hybrid kernel used
++            // Mat4 never replays. Keep the FP32 slot spacing, but use
++            // only half the payload for its already rounded values.
++            if (separateKV_ && !cubeFront_ && stopLevel_ == 0 && ldb == hckv_ + dr_ && kTotal == he_ && ldb != hcq_) {
++                fp.quantPre = QuantMode_t::F322BF16;
++                Fixpipe<bfloat16_t, float, CFG_ROW_MAJOR>(ringBf_[slotBase * 2], l0cR[nOff * mPad], fp);
++            } else if (stopLevel_ == 13) {                // probe: the bf16 mode the hybrid kernel used
+                 fp.quantPre = QuantMode_t::F322BF16;
+                 Fixpipe<bfloat16_t, float, CFG_ROW_MAJOR>(ringBf_[slotBase], l0cR[nOff * mPad], fp);
+             } else {
+@@ -3077,7 +3082,21 @@ private:
+             --pendVm_[0];
+             WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+             Trace(0xAB00, 0x11);                    // probe: V_MTE2 wait returned
+-            DataCopy(piece, ringF_[slotBase_], n);
++            const bool compact = separateKV_ && !cubeFront_ && kind == 4 && stopLevel_ == 0 && hckv_ + dr_ != hcq_;
++            LocalTensor<bfloat16_t> bf = Ub()[OFF_WORK + W_BF].ReinterpretCast<bfloat16_t>();
++            if (compact) {
++                if (nOff == 0) {
++                    PipeBarrier<PIPE_ALL>();
++                }
++                DataCopyParams cp;
++                cp.blockCount = static_cast<uint16_t>(mCur);
++                cp.blockLen = static_cast<uint16_t>(stripW / 16);
++                cp.srcStride = 0;
++                cp.dstStride = static_cast<uint16_t>((w - stripW) / 16);
++                DataCopy(img[nOff], ringBf_[slotBase_ * 2], cp);
++            } else {
++                DataCopy(piece, ringF_[slotBase_], n);
++            }
+             SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+             SetFlag<HardEvent::MTE2_S>(EVENT_ID1);
+             WaitFlag<HardEvent::MTE2_S>(EVENT_ID1);
+@@ -3105,21 +3124,22 @@ private:
+                 BandTest(n, np, slope, mask);
+                 PipeBarrier<PIPE_ALL>();          // the lane scan reads the mask from the scalar unit
+             }
+-            LocalTensor<bfloat16_t> bf = Ub()[OFF_WORK + W_BF].ReinterpretCast<bfloat16_t>();
+-            Cast(bf, piece, RoundMode::CAST_RINT, n);
+-            PipeBarrier<PIPE_V>();
+-            // bit copy of the strip rows into the image columns (x + 0 or x * 1 would turn -0 into +0)
+-            BinaryRepeatParams rp;
+-            rp.dstBlkStride = 1;
+-            rp.src0BlkStride = 1;
+-            rp.src1BlkStride = 0;
+-            rp.dstRepStride = static_cast<uint8_t>(w / 16);
+-            rp.src0RepStride = static_cast<uint8_t>(stripW / 16);
+-            rp.src1RepStride = 0;
+-            Or(imgU.ReinterpretCast<uint16_t>()[nOff], bf.ReinterpretCast<uint16_t>(),
+-               Ub()[OFF_ZERO].ReinterpretCast<uint16_t>(), static_cast<uint64_t>(stripW), static_cast<uint8_t>(mCur),
+-               rp);
+-            PipeBarrier<PIPE_V>();
++            if (!compact) {
++                Cast(bf, piece, RoundMode::CAST_RINT, n);
++                PipeBarrier<PIPE_V>();
++                // bit copy of the strip rows into the image columns (x + 0 or x * 1 would turn -0 into +0)
++                BinaryRepeatParams rp;
++                rp.dstBlkStride = 1;
++                rp.src0BlkStride = 1;
++                rp.src1BlkStride = 0;
++                rp.dstRepStride = static_cast<uint8_t>(w / 16);
++                rp.src0RepStride = static_cast<uint8_t>(stripW / 16);
++                rp.src1RepStride = 0;
++                Or(imgU.ReinterpretCast<uint16_t>()[nOff], bf.ReinterpretCast<uint16_t>(),
++                   Ub()[OFF_ZERO].ReinterpretCast<uint16_t>(), static_cast<uint64_t>(stripW), static_cast<uint8_t>(mCur),
++                   rp);
++                PipeBarrier<PIPE_V>();
++            }
+             SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+             ++pendVm_[0];
+             Trace(0xAB00, 0x03);                    // probe: band test and image done

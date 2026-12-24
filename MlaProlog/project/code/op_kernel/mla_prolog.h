@@ -112,12 +112,20 @@ __aicore__ inline float SqrtExact(float value)
     const int32_t e = static_cast<int32_t>(bits >> 23) - 127;
     const uint64_t mant = (bits & 0x7fffffu) | (1u << 23);
     const uint64_t num = mant << (23 + (e & 1));
-    uint64_t root = 1u << 23;
+    // Q30 reciprocal square root on [1,4). Start from the secant
+    // through (1,1) and (4,1/2), then refine without variable division.
+    constexpr uint64_t unit = 1ULL << 30;
+    const uint64_t x = num >> 16;
+    uint64_t y = (7 * unit - x) / 6;
     #pragma unroll
-    for (int32_t i = 22; i >= 0; --i) {
-        const uint64_t trial = root | (1u << i);
-        root = trial * trial <= num ? trial : root;
+    for (int32_t i = 0; i < 4; ++i) {
+        const uint64_t xy = (x * y) >> 30;
+        const uint64_t xyy = (xy * y) >> 30;
+        y = (y * (3 * unit - xyy)) >> 31;
     }
+    uint64_t root = (x * y) >> 37;
+    root -= root * root > num;
+    root += (root + 1) * (root + 1) <= num;
     root += num - root * root > root;
     return FloatOf((static_cast<uint32_t>((e >> 1) + 126) << 23) + static_cast<uint32_t>(root));
 }
@@ -760,7 +768,7 @@ private:
             ProjectPanels(bGm, bCol0, ldb, rows, cGm, cRow0 * ldc + cCol0, ldc);
             return;
         }
-        const int32_t depth = ChunkDepth(rows);
+        const int32_t depth = rows >= 5 && rows <= 8 && lda == 7168 ? 128 : ChunkDepth(rows);
         // Brcb needs eight-row alignment. Accumulate only live rows.
         const int32_t rpad = (rows + 7) & ~7;
         const int32_t accElems = rpad * CGB;
@@ -776,9 +784,10 @@ private:
         const int32_t offOut = offXbc + (strided ? depth * rows : 8 * rpad) * 8 * 4;
         const int32_t offWb = offOut + accElems * 2;
         const int32_t offWf = offWb + 2 * depth * CGB * 2;
-        const int32_t offXb = offWf + 2 * depth * CGB * 4;
+        const int32_t slots = depth == 128 ? 1 : 2;
+        const int32_t offXb = offWf + slots * depth * CGB * 4;
         const int32_t offXf = offXb + 2 * rpad * depth * 2;
-        const int32_t offXT = offXf + 2 * rpad * depth * 4;
+        const int32_t offXT = offXf + slots * rpad * depth * 4;
         const int32_t offPan = OFF_CACHE_IDX;   // cache_index buffer: not in use during the matmul stages
 
         LocalTensor<float> acc = ubBuf_.Get<float>()[offAcc / 4];
@@ -790,11 +799,11 @@ private:
         LocalTensor<bfloat16_t> wb0 = ubBuf_.Get<bfloat16_t>()[offWb / 2];
         LocalTensor<bfloat16_t> wb1 = wb0[depth * CGB];
         LocalTensor<float> wf0 = ubBuf_.Get<float>()[offWf / 4];
-        LocalTensor<float> wf1 = wf0[depth * CGB];
+        LocalTensor<float> wf1 = wf0[(slots - 1) * depth * CGB];
         LocalTensor<bfloat16_t> xb0 = ubBuf_.Get<bfloat16_t>()[offXb / 2];
         LocalTensor<bfloat16_t> xb1 = xb0[rpad * depth];
         LocalTensor<float> xf0 = ubBuf_.Get<float>()[offXf / 4];
-        LocalTensor<float> xf1 = xf0[rpad * depth];
+        LocalTensor<float> xf1 = xf0[(slots - 1) * rpad * depth];
 
         BinaryRepeatParams mp;                  // repeat r = row r; src1: every block reads broadcast block r
         mp.dstBlkStride = 1;
@@ -879,6 +888,10 @@ private:
                 AccumulateShort<4>(pan, wf, xbc, depth, mp);
                 continue;
             }
+            if (rows == 7) {
+                AccumulateShort<7>(pan, wf, xbc, depth, mp);
+                continue;
+            }
             if (rows == 8) {
                 AccumulateShort<8>(pan, wf, xbc, depth, mp);
                 continue;
@@ -953,7 +966,7 @@ private:
         const LocalTensor<bfloat16_t>& xb0, const LocalTensor<bfloat16_t>& xb1,
         const LocalTensor<bfloat16_t>& wb0, const LocalTensor<bfloat16_t>& wb1)
     {
-        const int32_t depth = ChunkDepth(rows);
+        const int32_t depth = rows >= 5 && rows <= 8 && lda == 7168 ? 128 : ChunkDepth(rows);
         const int32_t cur = ci & 1;
         const int64_t kc = static_cast<int64_t>(ci) * depth;
         DataCopyParams xp;
@@ -1495,6 +1508,7 @@ public:
         // the areas live in the outputs (fxInWs = 0: the judge charges every declared workspace MB) or, as the
         // fallback, all in the workspace (fxInWs = 1); every area sits inside one segment at its byte offset
         expand_ = tiling->fxInWs == 0;
+        separateKV_ = tiling->offS4 != tiling->offS2;
         GM_ADDR wsBase = workspace + tiling->sysWsBytes + tiling->fxOff;
         GM_ADDR seg[5] = {query, query_rope, kv_cache_updated, kr_cache_updated, wsBase};
         if (tiling->fxInWs != 0) {
@@ -1767,7 +1781,7 @@ private:
     __aicore__ inline void CubeTile(
         const GlobalTensor<bfloat16_t>& aGm, int64_t aBase, int64_t lda,
         const GlobalTensor<bfloat16_t>& bGm, int64_t bBase, int64_t ldb,
-        int32_t mCur, int32_t wSub, int32_t kTotal, int32_t stripW, int64_t queryOffset = -1)
+        int32_t mCur, int32_t wSub, int32_t kTotal, int32_t stripW, int64_t queryOffset = -1, int64_t s2Offset = -1, bool kvOutput = false)
     {
         const int32_t mPad = (mCur + 15) & ~15;
         const int32_t m1 = mPad >> 4;
@@ -1940,6 +1954,21 @@ private:
         qCO1_.EnQue(l0c);
         LocalTensor<float> l0cR = qCO1_.DeQue<float>();
 
+        if (s2Offset >= 0) {
+            FixpipeParamsV220 fp;
+            fp.nSize = static_cast<uint16_t>(wSub);
+            fp.mSize = static_cast<uint16_t>(mCur);
+            fp.srcStride = static_cast<uint32_t>(mPad);
+            fp.dstStride = static_cast<uint32_t>(kvOutput ? hckv_ + dr_ : cols2_);
+            fp.quantPre = QuantMode_t::F322BF16;
+            if (kvOutput) {
+                Fixpipe<bfloat16_t, float, CFG_ROW_MAJOR>(s4Gm_[s2Offset], l0cR, fp);
+            } else {
+                Fixpipe<bfloat16_t, float, CFG_ROW_MAJOR>(s2Gm_[s2Offset], l0cR, fp);
+            }
+            qCO1_.FreeTensor(l0cR);
+            return;
+        }
         if (queryOffset >= 0) {
             // Mat3 has no downstream normalization. Convert once in FIX
             // and write the final strided query tile without a ring trip.
@@ -2185,12 +2214,22 @@ private:
         }
     }
 
+    // Place the first KV tasks on the unused suffix of the Q core grid.
+    __aicore__ inline int32_t FirstKVTask(int32_t core) const
+    {
+        const int32_t q = nR_ * c1Blocks_;
+        if (q >= P_ || stopLevel_ != 0) {
+            return core;
+        }
+        return core >= q ? core - q : core + P_ - q;
+    }
+
     __aicore__ inline void StageMat4Aic()
     {
         Trace(0xA400, 0);
         const int32_t cols = static_cast<int32_t>(hckv_ + dr_);
         const int32_t tasks = nR_ * c4Blocks_;
-        for (int32_t task = core_; task < tasks; task += P_) {
+        for (int32_t task = FirstKVTask(core_); task < tasks; task += P_) {
             Trace(0xA500, static_cast<uint32_t>(task));
             const int32_t cb = task % c4Blocks_;
             const int64_t row0 = static_cast<int64_t>(task / c4Blocks_) * rowsPer_;
@@ -2201,6 +2240,16 @@ private:
             int32_t bs = 0;
             int32_t be = 0;
             Mat4Block(cb, bs, be);
+            if (DirectS2()) {
+                if (!countOnly_) {
+                    for (int32_t c = bs; c < be; c += 128) {
+                        const int32_t width = be - c < 128 ? be - c : 128;
+                        CubeTile(tokenXGm_, row0 * he_, he_, wDkvKrGm_, c, cols, mCur, width,
+                                 static_cast<int32_t>(he_), strip4_, -1, row0 * cols + c, true);
+                    }
+                }
+                continue;
+            }
             int32_t c = bs;
             while (c < be) {
                 if (be - c >= 128) {
@@ -2216,6 +2265,9 @@ private:
                 }
             }
         }
+        if (DirectS2() && !countOnly_) {
+            SignalVecAiv(readyId_);
+        }
     }
 
     // the next mat2 tile of a head: tiles of 128 columns over the D + Dr columns of the head, the last 64 wide
@@ -2229,6 +2281,12 @@ private:
             ns = 1;
             w = cols - c;
         }
+    }
+
+    __aicore__ inline bool DirectS2() const
+    {
+        // A zero cap and strict LT never select a replay lane.
+        return expand_ && band2_ == 0.0f && fixMode_ == 0 && stopLevel_ == 0;
     }
 
     __aicore__ inline void StageMat23Aic()
@@ -2247,8 +2305,18 @@ private:
                 int32_t ns = 1;
                 int32_t w = 0;
                 Mat2Tile(c, cols, ns, w);
-                CubeSuperTile(s1Gm_, row0 * hcq_, hcq_, wUqQrGm_, static_cast<int64_t>(h) * cols + c, cols2_, mCur,
-                              ns, w, static_cast<int32_t>(hcq_), strip2_);
+                if (DirectS2()) {
+                    if (!countOnly_) {
+                        for (int32_t j = 0; j < ns; ++j) {
+                            const int64_t col = static_cast<int64_t>(h) * cols + c + j * w;
+                            CubeTile(s1Gm_, row0 * hcq_, hcq_, wUqQrGm_, col, cols2_, mCur, w,
+                                     static_cast<int32_t>(hcq_), strip2_, -1, row0 * cols2_ + col);
+                        }
+                    }
+                } else {
+                    CubeSuperTile(s1Gm_, row0 * hcq_, hcq_, wUqQrGm_, static_cast<int64_t>(h) * cols + c, cols2_, mCur,
+                                  ns, w, static_cast<int32_t>(hcq_), strip2_);
+                }
                 c += ns * w;
             }
             if (expand_) {
@@ -2268,6 +2336,9 @@ private:
             }
         }
         if (expand_ && !countOnly_) {
+            if (DirectS2()) {
+                SignalVecAiv(readyId_);
+            }
             CrossCoreWaitFlag(F_S2);
             // The first 128 columns contain the input. Write that tile last,
             // after the other three tiles have finished reading the same head.
@@ -3213,9 +3284,12 @@ private:
 
     __aicore__ inline void StageMat4Aiv()
     {
+        if (DirectS2()) {
+            CrossCoreWaitFlag(readyId_);
+        }
         const int32_t cols = static_cast<int32_t>(hckv_ + dr_);
         const int32_t tasks = nR_ * c4Blocks_;
-        for (int32_t task = aicOfAiv_; task < tasks; task += P_) {
+        for (int32_t task = FirstKVTask(aicOfAiv_); task < tasks; task += P_) {
             const int32_t cb = task % c4Blocks_;
             const int64_t row0 = static_cast<int64_t>(task / c4Blocks_) * rowsPer_;
             const int32_t mCur = RowCount(row0);
@@ -3225,6 +3299,26 @@ private:
             int32_t bs = 0;
             int32_t be = 0;
             Mat4Block(cb, bs, be);
+            if (DirectS2()) {
+                // The 64-column rotary tail needs no RMS reduction.
+                LocalTensor<bfloat16_t> img = Ub()[OFF_IMG0].ReinterpretCast<bfloat16_t>();
+                LocalTensor<float> sums = Wf(W_SUM);
+                for (int32_t c = bs + subId_ * 128; c + 128 <= be; c += 256) {
+                    PipeBarrier<PIPE_ALL>();
+                    DataCopyParams cp;
+                    cp.blockCount = static_cast<uint16_t>(mCur);
+                    cp.blockLen = 8;
+                    cp.srcStride = static_cast<uint16_t>((cols - 128) / 16);
+                    cp.dstStride = 0;
+                    DataCopy(img, s4Gm_[row0 * cols + c], cp);
+                    PipeBarrier<PIPE_ALL>();
+                    ChunkSum(img, mCur, 128, sums);
+                    PipeBarrier<PIPE_ALL>();
+                    DataCopyPad(sum4Gm_[static_cast<int64_t>(c / 128) * t8_ + row0], sums,
+                                DataCopyExtParams{1, static_cast<uint32_t>(mCur * 4), 0, 0, 0});
+                }
+                continue;
+            }
             int32_t c = bs;
             while (c < be) {
                 if (be - c >= 128) {
@@ -3289,11 +3383,16 @@ private:
         Cast(gF, gB, RoundMode::CAST_NONE, 128);
         Duplicate(vecSplit, 4097.0f, n);
         PipeBarrier<PIPE_V>();
-        Gather(gF, gF, TableU(OFF_CI), 0, n);         // gamma of every column
         Gather(vecS, rmsRows, TableU(OFF_RI), 0, n);  // rms of every row
         PipeBarrier<PIPE_V>();
         NsMlaProlog::DivideRms(xF, vecS, vecSplit, q0, qHi, qLo, dHi, dLo, prod, t, u, corr, out, n);
-        Mul(out, out, gF, n);
+        // Broadcast two 64-element halves of gamma over the batch.
+        BinaryRepeatParams gp;
+        gp.dstBlkStride = gp.src0BlkStride = gp.src1BlkStride = 1;
+        gp.dstRepStride = gp.src0RepStride = 16;
+        gp.src1RepStride = 0;
+        Mul(out, out, gF, static_cast<uint64_t>(64), static_cast<uint8_t>(NRMI), gp);
+        Mul(out[64], out[64], gF[64], static_cast<uint64_t>(64), static_cast<uint8_t>(NRMI), gp);
         PipeBarrier<PIPE_V>();
         Cast(oB, out, RoundMode::CAST_RINT, n);
         PipeBarrier<PIPE_V>();
@@ -3305,24 +3404,28 @@ private:
     {
         LocalTensor<float> sums = Wf(N_SUMS);
         const int32_t m8 = (mCur + 7) & ~7;         // UB stride of a chunk: 32-byte aligned
-        for (int32_t c = 0; c < nChunks; ++c) {
-            DataCopyPad(sums[c * m8], sumGm[static_cast<int64_t>(c) * t8_ + row0],
-                        DataCopyExtParams{1, static_cast<uint32_t>(mCur * 4), 0, 0, 0},
-                        DataCopyPadExtParams<float>{false, 0, 0, 0});
+        // One DMA for the owned rows of all chunks. GM strides use
+        // bytes, while each UB destination is padded to a 32-byte block.
+        DataCopyPad(sums, sumGm[row0],
+                    DataCopyExtParams{static_cast<uint16_t>(nChunks), static_cast<uint32_t>(mCur * 4),
+                                      static_cast<uint32_t>((t8_ - mCur) * 4), 0, 0},
+                    DataCopyPadExtParams<float>{false, 0, 0, 0});
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        // Each sub-block owns at most 48 rows. Use one repeat per
+        // adjacent pair and keep each partial at its leftmost chunk.
+        BinaryRepeatParams rp;
+        rp.dstBlkStride = rp.src0BlkStride = rp.src1BlkStride = 1;
+        for (int32_t step = 1; step < nChunks; step *= 2) {
+            const uint8_t stride = static_cast<uint8_t>(step * 2 * m8 / 8);
+            rp.dstRepStride = rp.src0RepStride = rp.src1RepStride = stride;
+            Add(sums, sums, sums[step * m8], static_cast<uint64_t>(mCur),
+                static_cast<uint8_t>(nChunks / (2 * step)), rp);
+            PipeBarrier<PIPE_V>();
         }
-        SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
-        WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+        PipeBarrier<PIPE_ALL>();
         for (int32_t r = 0; r < mCur; ++r) {
-            float s[16];
-            for (int32_t c = 0; c < nChunks; ++c) {
-                s[c] = sums.GetValue(c * m8 + r);
-            }
-            for (int32_t sz = nChunks; sz > 1; sz >>= 1) {
-                for (int32_t i = 0; i < (sz >> 1); ++i) {
-                    s[i] = s[2 * i] + s[2 * i + 1];
-                }
-            }
-            rmsRows.SetValue(r, SqrtExact(DivExact(s[0], n) + eps));
+            rmsRows.SetValue(r, SqrtExact(DivExact(sums.GetValue(r), n) + eps));
         }
         PipeBarrier<PIPE_ALL>();
     }
@@ -3347,13 +3450,15 @@ private:
         }
         LocalTensor<uint8_t> ub = Ub();
         LocalTensor<bfloat16_t> xB = ub[OFF_WORK + N_XB].ReinterpretCast<bfloat16_t>();
-        LocalTensor<bfloat16_t> gB = ub[OFF_WORK + N_GB].ReinterpretCast<bfloat16_t>();
+        LocalTensor<bfloat16_t> gB = ub[OFF_WORK + 64 * 1024].ReinterpretCast<bfloat16_t>();
         LocalTensor<bfloat16_t> oB = ub[OFF_WORK + N_OB].ReinterpretCast<bfloat16_t>();
         LocalTensor<float> rmsRows = Wf(N_RMS);
-        RowRms(row0, mCur, 16, sum1Gm_, rmsRows, static_cast<int32_t>(hcq_), epsCq_);
+        RowRms(row0 + rBeg, rEnd - rBeg, 16, sum1Gm_, rmsRows, static_cast<int32_t>(hcq_), epsCq_);
+        // Reuse gamma across all row batches of this column range.
+        DataCopy(gB, gammaCqGm_[c0], cEnd - c0);
         for (int32_t r = rBeg; r < rEnd; r += NRMI) {
             const int32_t rows = (rEnd - r >= NRMI) ? NRMI : (rEnd - r);
-            BatchRms(rmsRows, r, rows);
+            BatchRms(rmsRows, r - rBeg, rows);
             for (int32_t c = c0; c < cEnd; c += 96) {
                 DataCopyParams pi;
                 pi.blockCount = static_cast<uint16_t>(rows);
@@ -3361,10 +3466,9 @@ private:
                 pi.srcStride = static_cast<uint16_t>((hcq_ - 96) * 2 / 32);
                 pi.dstStride = static_cast<uint16_t>((128 - 96) * 2 / 32);
                 DataCopy(xB, s1Gm_[(row0 + r) * hcq_ + c], pi);
-                DataCopy(gB, gammaCqGm_[c], 96);
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
                 WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-                NormFlat(xB, gB, rmsRows, oB);
+                NormFlat(xB, gB[c - c0], rmsRows, oB);
                 SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
                 WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
                 DataCopyParams po;
@@ -3451,7 +3555,7 @@ private:
         LocalTensor<uint8_t> last = ub[OFF_LAST];
         LocalTensor<int64_t> ci = ub[OFF_CACHEIDX].ReinterpretCast<int64_t>();
         LocalTensor<bfloat16_t> xB = ub[OFF_WORK + N_XB].ReinterpretCast<bfloat16_t>();
-        LocalTensor<bfloat16_t> gB = ub[OFF_WORK + N_GB].ReinterpretCast<bfloat16_t>();
+        LocalTensor<bfloat16_t> gB = ub[OFF_WORK + 64 * 1024].ReinterpretCast<bfloat16_t>();
         LocalTensor<bfloat16_t> oB = ub[OFF_WORK + N_OB].ReinterpretCast<bfloat16_t>();
         LocalTensor<float> rmsRows = Wf(N_RMS);
         const int32_t mCur = RowCount(row0);
@@ -3473,37 +3577,41 @@ private:
             }
             last.SetValue(r, static_cast<uint8_t>(free ? 1 : 0));
         }
-        RowRms(row0, mCur, 4, sum4Gm_, rmsRows, static_cast<int32_t>(hckv_), epsCkv_);
-        for (int32_t r = rBeg; r < rEnd; r += NRMI) {
-            const int32_t rows = (rEnd - r >= NRMI) ? NRMI : (rEnd - r);
-            BatchRms(rmsRows, r, rows);
-            for (int32_t c = bs; c < static_cast<int32_t>(hckv_); c += 128) {
-                DataCopyParams pi;
-                pi.blockCount = static_cast<uint16_t>(rows);
-                pi.blockLen = static_cast<uint16_t>(128 * 2 / 32);
-                pi.srcStride = static_cast<uint16_t>((hckv_ + dr_ - 128) * 2 / 32);
-                pi.dstStride = 0;
-                DataCopy(xB, s4Gm_[(row0 + r) * (hckv_ + dr_) + c], pi);
-                DataCopy(gB, gammaCkvGm_[c], 128);
-                SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
-                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-                NormFlat(xB, gB, rmsRows, oB);
-                SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
-                WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-                for (int32_t i = 0; i < rows; ++i) {
-                    if (last.GetValue(r + i) == 0) {
-                        continue;
+        // The rotary-only owner needs the slot map, but no KV norms.
+        if (bs < hckv_) {
+            RowRms(row0 + rBeg, rEnd - rBeg, 4, sum4Gm_, rmsRows, static_cast<int32_t>(hckv_), epsCkv_);
+            // Reuse gamma across all row batches of this column range.
+            DataCopy(gB, gammaCkvGm_[bs], (be < hckv_ ? be : static_cast<int32_t>(hckv_)) - bs);
+            for (int32_t r = rBeg; r < rEnd; r += NRMI) {
+                const int32_t rows = (rEnd - r >= NRMI) ? NRMI : (rEnd - r);
+                BatchRms(rmsRows, r - rBeg, rows);
+                for (int32_t c = bs; c < be && c < static_cast<int32_t>(hckv_); c += 128) {
+                    DataCopyParams pi;
+                    pi.blockCount = static_cast<uint16_t>(rows);
+                    pi.blockLen = static_cast<uint16_t>(128 * 2 / 32);
+                    pi.srcStride = static_cast<uint16_t>((hckv_ + dr_ - 128) * 2 / 32);
+                    pi.dstStride = 0;
+                    DataCopy(xB, s4Gm_[(row0 + r) * (hckv_ + dr_) + c], pi);
+                    SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                    WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                    NormFlat(xB, gB[c - bs], rmsRows, oB);
+                    SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                    WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                    for (int32_t i = 0; i < rows; ++i) {
+                        if (last.GetValue(r + i) == 0) {
+                            continue;
+                        }
+                        const int64_t slot = ci.GetValue(r + i);
+                        DataCopy(kvCacheOutGm_[slot * hckv_ + c], oB[i * 128], 128);
                     }
-                    const int64_t slot = ci.GetValue(r + i);
-                    DataCopy(kvCacheOutGm_[slot * hckv_ + c], oB[i * 128], 128);
+                    SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
+                    WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+                    // the norms own this event id: ids 0 / 1 carry the rescan's "buffer free" flags, which are still raised
+                    // when a norm starts, and a wait that such a leftover satisfies lets the next column block's loads run
+                    // while NormFlat still reads xB (the first block of every two-block task came out wrong)
+                    SetFlag<HardEvent::V_MTE2>(EVENT_ID2);
+                    WaitFlag<HardEvent::V_MTE2>(EVENT_ID2);
                 }
-                SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
-                WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
-                // the norms own this event id: ids 0 / 1 carry the rescan's "buffer free" flags, which are still raised
-                // when a norm starts, and a wait that such a leftover satisfies lets the next column block's loads run
-                // while NormFlat still reads xB (the first block of every two-block task came out wrong)
-                SetFlag<HardEvent::V_MTE2>(EVENT_ID2);
-                WaitFlag<HardEvent::V_MTE2>(EVENT_ID2);
             }
         }
         if (cb + 1 == c4Blocks_) {
@@ -3540,7 +3648,10 @@ private:
     {
         const int32_t cols = static_cast<int32_t>(d_ + dr_);
         const int32_t tasks = nR_ * static_cast<int32_t>(nHeads_);
-        for (int32_t task = aicOfAiv_; task < tasks; task += P_) {
+        if (DirectS2()) {
+            CrossCoreWaitFlag(readyId_);
+        }
+        for (int32_t task = aicOfAiv_; !DirectS2() && task < tasks; task += P_) {
             const int32_t h = task % nHeads_;
             const int64_t row0 = static_cast<int64_t>(task / nHeads_) * rowsPer_;
             const int32_t mCur = RowCount(row0);
@@ -3600,10 +3711,14 @@ private:
                 const int64_t rowEnd = rowBeg + per < t_ ? rowBeg + per : t_;
                 const int64_t step = nHeads_ < 32 ? (32 / nHeads_) * nHeads_ : 32;
                 const int32_t nh = static_cast<int32_t>(nHeads_);
-                for (int64_t i = rowBeg * nHeads_; i < rowEnd * nHeads_; i += step) {
-                    const int64_t rem = rowEnd * nHeads_ - i;
-                    RopeRows(s2Gm_, i * cols + d_, cols, i / nHeads_, 0, nh, static_cast<int32_t>(rem < step ? rem : step),
+                for (int64_t i = rowBeg * nHeads_; i < rowEnd * nHeads_;) {
+                    // A partial group of a wide token must use only its
+                    // own trig row, even when another token follows.
+                    const int64_t rem = nh > 32 && nh % 32 != 0 ? nh - i % nh : rowEnd * nHeads_ - i;
+                    const int32_t count = static_cast<int32_t>(rem < step ? rem : step);
+                    RopeRows(s2Gm_, i * cols + d_, cols, i / nHeads_, 0, nh, count,
                              queryRopeGm_, i * dr_, dr_, i == rowBeg * nHeads_);
+                    i += count;
                 }
             } else {
                 for (int64_t i = aivIdx_; i < t_ * nHeads_; i += aivNum_) {
@@ -3942,23 +4057,32 @@ private:
         if (stopLevel_ >= 1 && stopLevel_ < 60) {   // probe: 1..59 = stage 1 only
             return;
         }
+        if (DirectS2()) {
+            PipeBarrier<PIPE_ALL>();
+            StageMat4Aiv();
+        }
         Trace(0xB400, 0);
         SyncVectors();
         Trace(0xB500, 0);
         StageNorm1Aiv();
         Trace(0xB600, 0);
-        SyncVectors();
+        if (DirectS2() && !separateKV_) {
+            PipeBarrier<PIPE_ALL>();
+        } else {
+            SyncVectors();
+        }
         Trace(0xB600, 1);
-        if (!balanced_ || subId_ == 0) {     // sub-block 0 has seen every core pass the barrier
+        if ((!DirectS2() || separateKV_) && (!balanced_ || subId_ == 0)) {     // sub-block 0 has seen every core pass the barrier
             SignalCross(0x2, F_BAR);
         }
         if ((stopLevel_ >= 2 && stopLevel_ < 60) || stopLevel_ == 62 || stopLevel_ == 64) {
             return;                             // probe: 62 / 64 = nothing after norm1
         }
         Trace(0xB700, 0);
-        StageMat4Aiv();
-        Trace(0xB800, 0);
-        SyncVectors();
+        if (!DirectS2()) {
+            StageMat4Aiv();
+            SyncVectors();
+        }
         Trace(0xB800, 1);
         if (stopLevel_ >= 3) {
             return;
@@ -3967,6 +4091,10 @@ private:
         StageNorm2Aiv();
         Trace(0xBA00, 0);
         SyncVectors();     // S4 shares its area with S2: every core is done with S4 first
+        // Direct FIX writes must wait until S4 is retired on every AIV.
+        if (DirectS2() && !separateKV_ && (!balanced_ || subId_ == 0)) {
+            SignalCross(0x2, F_BAR);
+        }
         StageMat23Aiv();
         Trace(0xBD00, 0);
         CopyCache();
@@ -4258,6 +4386,7 @@ private:
     int32_t rowsPer_ = 0;
     int32_t ringDepth_ = 1;
     int64_t ringStride_ = 0;
+    bool separateKV_ = false;
     bool expand_ = false;
     GM_ADDR ringA_ = nullptr;          // ring of core c: below ringSplit_ ringA_ + c * block, else
     GM_ADDR ringB_ = nullptr;          // ringB_ + (c - ringSplit_) * block, block = ringDepth_ * ringStride_
