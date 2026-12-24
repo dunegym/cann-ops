@@ -79,6 +79,9 @@ build_out/
 *.run
 /*/work/
 
+# Per-operator git worktrees (branches of the same name)
+/workspace/
+
 # Local credentials and CANNJudge session data
 .env
 .env.*
