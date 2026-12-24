@@ -25,6 +25,7 @@ namespace NsMlaProlog {
 
 using namespace AscendC;
 
+constexpr uint64_t SYS_WS_BYTES = 16ULL * 1024ULL * 1024ULL;   // bytes the runtime keeps in front of the workspace argument
 constexpr int32_t CGB = 64;              // columns per matmul work item
 // A 64-deep tile fits below the transpose table for at most 32 rows.
 // Both layouts need no more than 2048 transpose offsets.
@@ -230,6 +231,14 @@ public:
         krCacheOutGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(kr_cache_updated));
         narrow_ = reuse_ && tiling->wsMat2Off == 0;
         splitKr_ = narrow_ || (reuse_ && nHeads_ == 4);
+        // Without a Cube front, S1 lives in the declared workspace and every row is normed in one batch:
+        // three barriers instead of three per batch of T * N / 3 rows.
+        s1InWs_ = narrow_ && !tiling->cubeFront;
+        if (s1InWs_) {
+            // The pointer the kernel receives lies 16 MiB behind the start of the allocation (the runtime keeps
+            // its system part there); with a declaration of the user bytes only, stores must go to its start.
+            s1Gm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(workspace - SYS_WS_BYTES));
+        }
         if (reuse_) {
             const int64_t width = nHeads_ * hckv_;
             hold_ = static_cast<int32_t>((t_ * (hcq_ + nHeads_ * (d_ + dr_)) + width - 1) / width);
@@ -399,6 +408,12 @@ private:
 
     // [146,162) KiB holds up to two S1/S4 tiles. [162,170) holds
     // the S2 slice accumulated across batches. All three fit for T<=64.
+    // S1: the declared workspace when s1InWs_ (one batch), else the start of Query.
+    __aicore__ inline const GlobalTensor<bfloat16_t>& S1() const
+    {
+        return s1InWs_ ? s1Gm_ : queryGm_;
+    }
+
     __aicore__ inline void NarrowProjection()
     {
         defer_ = true;
@@ -411,7 +426,7 @@ private:
         PipeBarrier<PIPE_ALL>();
         LocalTensor<bfloat16_t> first = ubBuf_.Get<bfloat16_t>()[146 * 512];
         LocalTensor<bfloat16_t> second = ubBuf_.Get<bfloat16_t>()[162 * 512];
-        const int32_t batch = static_cast<int32_t>(t_ * nHeads_ / 3);
+        const int32_t batch = s1InWs_ ? static_cast<int32_t>(t_) : static_cast<int32_t>(t_ * nHeads_ / 3);
         const int64_t cols = nHeads_ * (d_ + dr_);
         const int32_t col = aivIdx_ * CGB;
         DataCopyParams cp;
@@ -441,11 +456,11 @@ private:
             if (col < hcq_) {
                 cp.blockCount = static_cast<uint16_t>(rows);
                 cp.dstStride = static_cast<uint16_t>((hcq_ - CGB) / 16);
-                DataCopy(queryGm_[col], first[start * CGB], cp);
+                DataCopy(S1()[col], first[start * CGB], cp);
             }
             SyncVectors();
             for (int32_t r = aivIdx_; r < rows; r += aivNum_) {
-                RmsNormRow(queryGm_, r * hcq_, static_cast<int32_t>(hcq_), gammaCqGm_, epsCq_, queryGm_, r * hcq_);
+                RmsNormRow(S1(), r * hcq_, static_cast<int32_t>(hcq_), gammaCqGm_, epsCq_, S1(), r * hcq_);
             }
             SyncVectors();
             if (stage) {
@@ -458,7 +473,7 @@ private:
                     halfRows.srcStride = 48;
                     halfRows.dstStride = 0;
                     DataCopy(ubBuf_.Get<bfloat16_t>()[104 * 512 + (lo - row) * 768],
-                             queryGm_[(lo - start) * hcq_ + (upper ? 768 : 0)], halfRows);
+                             S1()[(lo - start) * hcq_ + (upper ? 768 : 0)], halfRows);
                 }
                 SyncVectors();
                 if (start + rows < t_) {
@@ -473,7 +488,7 @@ private:
                 pending_ = 16 * 512 + (start + row) * CGB;
                 const int32_t k = upper ? 768 : 0;
                 localS2_ = stage;
-                GemmSeq(queryGm_, row, k, hcq_, wUqQrGm_, k * cols + s2Col, cols, queryGm_, 0,
+                GemmSeq(S1(), row, k, hcq_, wUqQrGm_, k * cols + s2Col, cols, queryGm_, 0,
                         s2Col, cols, hold_, split ? 768 : static_cast<int32_t>(hcq_));
                 localS2_ = false;
             }
@@ -1182,6 +1197,7 @@ private:
     bool narrow_ = false;
     bool reuse_ = false;
     bool splitKr_ = false;
+    bool s1InWs_ = false;
     int32_t hold_ = 0;
     bool localS2_ = false;
     bool defer_ = false;
@@ -1198,6 +1214,7 @@ private:
     GlobalTensor<int64_t> cacheIndexGm_;
 
     GlobalTensor<float> partialGm_;
+    GlobalTensor<bfloat16_t> s1Gm_;               // S1 of the vector kernel: the declared workspace
     GlobalTensor<bfloat16_t> queryGm_, queryRopeGm_, kvCacheOutGm_, krCacheOutGm_;
     GlobalTensor<bfloat16_t> wsMat1Gm_, wsNorm1Gm_, wsMat2Gm_, wsMat4Gm_;
 
@@ -1299,7 +1316,7 @@ constexpr int32_t OFF_IMG1 = OFF_IMG0 + IMG_BYTES;
 constexpr int32_t OFF_WORK = 88 * 1024;         // scratch shared by the scan, the rescan and the norms (72 KB)
 constexpr int32_t WORK_BYTES = 72 * 1024;
 constexpr int32_t OFF_FLAGS = 160 * 1024;       // barrier slots of all vector cores + own value
-constexpr int32_t UB_BYTES = 188 * 1024;   // development (q03): 24 KB of rescan tables behind the layout
+constexpr int32_t UB_BYTES = 188 * 1024;   // 24 KB of rescan tables sit behind the kernel layout
 
 // scratch inside WORK (bytes): shared by the band scan, the rescan and the norms, which never overlap in time
 constexpr int32_t W_PIECE = 0;                  // [RMAX][32] fp32 strip
@@ -1552,7 +1569,7 @@ public:
                 pipe_.InitBuffer(qHead_, 1, RMAX * 256 * 2);
             }
             pipe_.InitBuffer(qB1_, 3, L1_SLOT);
-            if (kc_) {                                // development (MLA_B_KC): A chunks of 512 k, depth 2
+            if (kc_) {                                // A in chunks of 512 k, depth 2
                 pipe_.InitBuffer(qA1c_, 2, RMAX * 512 * 2);
             }
             pipe_.InitBuffer(qA2_, 2, L1_SLOT);
@@ -1666,7 +1683,7 @@ private:
     // C[rows, wSub] = A[rows, K] * B[K, wSub], one TQue-managed tile exactly like the tile routine of the validated
     // hybrid kernel (L0C ping-pong over the tiles, every event owned by a TQue).  The column strips of the result go
     // to the ring; READY for them is raised by SignalVecAiv once the tile has landed.
-    // development (MLA_B_OFETCH): columns of B fetched per row.  A tile narrower than 128 columns is fetched with
+    // Columns of B fetched per row.  A tile narrower than 128 columns is fetched with
     // 128 when the row of B holds them and a row is at least 1 KiB (256-byte blocks are about twice as fast on
     // MTE2 as 192-byte ones); the LoadData still takes the tile's own column fractals.
     __aicore__ inline int32_t FetchCols(int64_t bBase, int64_t ldb, int32_t wSub) const
@@ -1676,7 +1693,7 @@ private:
         return wSub;
     }
 
-    // development (MLA_B_PIPE): the two GM -> L1 copies of one k tile (the same parameters as the loop of CubeTile)
+    // The two GM -> L1 copies of one k tile (the same parameters as the loop of CubeTile)
     __aicore__ inline void LoadTileToL1(
         const GlobalTensor<bfloat16_t>& aGm, int64_t aBase, int64_t lda,
         const GlobalTensor<bfloat16_t>& bGm, int64_t bBase, int64_t ldb,
@@ -1709,7 +1726,7 @@ private:
         qB1_.EnQue(l1b);
     }
 
-    // development (MLA_B_PIPE): the k loop of CubeTile with the copies one tile ahead; C[rows, wSub] += A[rows, K] * B[K, wSub]
+    // The k loop of CubeTile with the copies one tile ahead; C[rows, wSub] += A[rows, K] * B[K, wSub]
     __aicore__ inline void CubeLoopPiped(
         const GlobalTensor<bfloat16_t>& aGm, int64_t aBase, int64_t lda,
         const GlobalTensor<bfloat16_t>& bGm, int64_t bBase, int64_t ldb,
@@ -1790,10 +1807,10 @@ private:
         const int32_t kTile = cubeFront_ && wSub > 64 ? 64 : 128;   // mPad * kTile and kTile * wSub fit a slot
 
         LocalTensor<float> l0c = qCO1_.AllocTensor<float>();
-        if (oneAic_ && !(expand_ && queryOffset >= 0 && d_ == 256)) {   // development (MLA_B_PIPE): copies one tile ahead
+        if (oneAic_ && !(expand_ && queryOffset >= 0 && d_ == 256)) {   // copies one tile ahead
             CubeLoopPiped(aGm, aBase, lda, bGm, bBase, ldb, mCur, wSub, kTotal, kTile, l0c);
         } else {
-        // development (MLA_B_KC): A in chunks of 512 k along k (rows of 1 KiB); 0 = one k tile a step
+        // A in chunks of 512 k along k (rows of 1 KiB); 0 = one k tile a step
         const int32_t kChunk = kc_ ? 512 : 0;
         int32_t aEnd = 0;                        // end (in k) of the A chunk held in aChunk
         bool aHeld = false;
@@ -1835,7 +1852,7 @@ private:
                 qA1_.EnQue(l1a);
             }
 
-            // B -> L1 in whole aligned 128-column blocks of the row (development MLA_B_ABLOCK): one or two blocks
+            // B -> L1 in whole aligned 128-column blocks of the row: one or two blocks
             // cover the tile's columns; the tile's own column fractals are picked at LoadData below
             const int32_t col = static_cast<int32_t>(bBase % ldb);
             int32_t first = col;
@@ -1873,7 +1890,7 @@ private:
 
             // L1 -> L0A (zZ: [m1, k1, 16(M), 16(K)])
             LocalTensor<bfloat16_t> l1aR;
-            const int32_t kf = (k0 % 512) >> 4;   // development (MLA_B_KC): k fractal of the step inside the chunk
+            const int32_t kf = (k0 % 512) >> 4;   // k fractal of the step inside the chunk
             if (cached) {
                 l1aR = cachedHead_[k0 * mPad];
             } else if (kChunk != 0) {
@@ -2908,7 +2925,7 @@ private:
             return;
         }
         Trace(0xC100, static_cast<uint32_t>(laneN_));
-        if (useF32_ && InterleavePass(kTotal)) {      // development (MLA_B_RK): the panel chains side by side
+        if (useF32_ && InterleavePass(kTotal)) {      // the panel chains side by side
             ReplayPanelsI<7>(aGm, aBase, lda, bGm, bBase, ldb, w, img);
             Trace(0xC200, 0);
             PipeBarrier<PIPE_ALL>();
@@ -2966,7 +2983,7 @@ private:
     }
 
     // =====================================================================================
-    // AIV: rescan with the panel chains interleaved (development knob MLA_B_RK bit 0)
+    // AIV: rescan with the panel chains interleaved (mode word rk_, bit 0)
     // =====================================================================================
     // NP = kTotal / 1024 panel chains advance together: k step j of every panel is one MulAddDst over NP * LP lanes
     // (lane p * LP + l: panel p, lane l; LP = the lanes of the group padded to 8), so the dependent steps of one

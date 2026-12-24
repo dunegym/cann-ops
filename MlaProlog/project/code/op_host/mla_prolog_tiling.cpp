@@ -336,6 +336,11 @@ static ge::graphStatus MlaPrologTilingFunc(gert::TilingContext* context)
             context->SetTilingKey(GET_TPL_TILING_KEY(MLAPROLOG_TPL_SCH_MODE_0));
             return ge::GRAPH_SUCCESS;
         }
+        // The vector kernel keeps S1 in the declared workspace: every row in one batch.
+        const int64_t s1Bytes = CeilAlign<int64_t>(t * hcq * 2, 512);
+        if (currentWorkspace[0] < static_cast<size_t>(s1Bytes)) {
+            currentWorkspace[0] = static_cast<size_t>(s1Bytes);
+        }
     }
     context->SetTilingKey(GET_TPL_TILING_KEY(MLAPROLOG_TPL_SCH_MODE_1));
     return ge::GRAPH_SUCCESS;
