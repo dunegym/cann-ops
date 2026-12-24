@@ -4,3 +4,5 @@
 MlaProlog/project/code/examples/sample_support.h -text !eol whitespace=cr-at-eol
 MlaProlog/project/code/samples/reference.py -text !eol whitespace=cr-at-eol
 MlaProlog/project/code/tests/ut/common/* -text !eol whitespace=cr-at-eol
+ConvTranspose2D/project/code/examples/sample_support.h -text !eol whitespace=cr-at-eol
+ConvTranspose2D/project/code/tests/ut/common/* -text !eol whitespace=cr-at-eol

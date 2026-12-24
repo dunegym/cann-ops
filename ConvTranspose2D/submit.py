@@ -21,14 +21,14 @@ def _normalized_sha256(text: str) -> str:
     return hashlib.sha256(text.replace("\r\n", "\n").encode("utf-8")).hexdigest()
 
 
-def collect_submission_files():
+def collect_submission_files(code_dir=CODE_DIR):
     """Verify read-only manifest entries and collect editable source files."""
     manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     problem_id = manifest["problem_id"]
     files = []
     for entry in manifest["files"]:
         rel_path = entry["path"]
-        file_path = CODE_DIR / rel_path
+        file_path = code_dir / rel_path
         if not file_path.is_file():
             raise FileNotFoundError(f"Missing project file: {file_path}")
         raw_text = file_path.read_text(encoding="utf-8-sig")
@@ -40,8 +40,7 @@ def collect_submission_files():
         else:
             actual_sha = hashlib.sha256(norm_text.encode("utf-8")).hexdigest()
             expected_sha = entry["sha256"]
-            # Also compare raw utf-8 in case template manifest was hashed with CRLF
-            raw_sha = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
+            raw_sha = hashlib.sha256(file_path.read_bytes()).hexdigest()
             if actual_sha != expected_sha and raw_sha != expected_sha:
                 raise ValueError(f"Read-only template file modified: {rel_path}")
     return problem_id, files
@@ -53,6 +52,8 @@ def main() -> int:
     parser.add_argument("--no-wait", action="store_true", help="Exit immediately after submit")
     parser.add_argument("--max-wait", type=int, default=300, help="Seconds to wait for result")
     parser.add_argument("--query", metavar="SUBMISSION_ID", help="Query an existing submission ID")
+    parser.add_argument("--code-dir", type=Path, default=CODE_DIR,
+                        help="Tree to submit instead of project/code (for example work/cand_tinyb/code)")
     args = parser.parse_args()
 
     client = CANNJudgeClient()
@@ -65,7 +66,7 @@ def main() -> int:
         print_submission_result(result)
         return 0
 
-    problem_id, files = collect_submission_files()
+    problem_id, files = collect_submission_files(args.code_dir.resolve())
     if args.dry_run:
         summary = {
             "problemId": problem_id,

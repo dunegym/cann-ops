@@ -7,13 +7,16 @@
 namespace gert {
 
 class InfershapeContextPara {
-public:
+  public:
     class TensorDescription {
-    public:
-        TensorDescription(const gert::StorageShape& shape, ge::DataType dtype, ge::Format format, bool isConst = false,
-            void* constValue = nullptr) :
-            shape_(shape), dtype_(dtype), format_(format), isConst_(isConst), constValue_(constValue) {}
-    public:
+      public:
+        TensorDescription(const gert::StorageShape& shape, ge::DataType dtype, ge::Format format,
+                          bool isConst = false, void* constValue = nullptr)
+            : shape_(shape), dtype_(dtype), format_(format), isConst_(isConst),
+              constValue_(constValue) {
+        }
+
+      public:
         gert::StorageShape shape_;
         ge::DataType dtype_ = ge::DT_FLOAT;
         ge::Format format_ = ge::FORMAT_ND;
@@ -22,39 +25,39 @@ public:
     };
 
     class OpAttr {
-    public:
-        OpAttr(const std::string& attrName, const Ops::Math::AnyValue& attr) : attrName_(attrName), attr_(attr) {}
-    public:
+      public:
+        OpAttr(const std::string& attrName, const Ops::Math::AnyValue& attr)
+            : attrName_(attrName), attr_(attr) {
+        }
+
+      public:
         std::string attrName_;
         Ops::Math::AnyValue attr_;
     };
-public:
+
+  public:
     InfershapeContextPara(const std::string& opName,
-                           const std::vector<TensorDescription>& inputTensorDesc,
-                           const std::vector<TensorDescription>& outputTensorDesc,
-                           const std::vector<OpAttr>& attrs,
-                           const std::vector<uint32_t>& inputInstanceNum = {},
-                           const std::vector<uint32_t>& outputInstanceNum = {}) : 
-                           opName_(opName),
-                           inputInstanceNum_(inputInstanceNum),
-                           outputInstanceNum_(outputInstanceNum),
-                           inputTensorDesc_(inputTensorDesc),
-                           outputTensorDesc_(outputTensorDesc),
-                           attrs_(attrs) {}
+                          const std::vector<TensorDescription>& inputTensorDesc,
+                          const std::vector<TensorDescription>& outputTensorDesc,
+                          const std::vector<OpAttr>& attrs,
+                          const std::vector<uint32_t>& inputInstanceNum = {},
+                          const std::vector<uint32_t>& outputInstanceNum = {})
+        : opName_(opName), inputInstanceNum_(inputInstanceNum),
+          outputInstanceNum_(outputInstanceNum), inputTensorDesc_(inputTensorDesc),
+          outputTensorDesc_(outputTensorDesc), attrs_(attrs) {
+    }
 
     InfershapeContextPara(const std::string& opName,
-                           const std::vector<TensorDescription>& inputTensorDesc,
-                           const std::vector<TensorDescription>& outputTensorDesc,
-                           const std::vector<uint32_t>& inputInstanceNum = {},
-                           const std::vector<uint32_t>& outputInstanceNum = {}) : 
-                           opName_(opName),
-                           inputInstanceNum_(inputInstanceNum),
-                           outputInstanceNum_(outputInstanceNum),
-                           inputTensorDesc_(inputTensorDesc),
-                           outputTensorDesc_(outputTensorDesc),
-                           attrs_() {}
+                          const std::vector<TensorDescription>& inputTensorDesc,
+                          const std::vector<TensorDescription>& outputTensorDesc,
+                          const std::vector<uint32_t>& inputInstanceNum = {},
+                          const std::vector<uint32_t>& outputInstanceNum = {})
+        : opName_(opName), inputInstanceNum_(inputInstanceNum),
+          outputInstanceNum_(outputInstanceNum), inputTensorDesc_(inputTensorDesc),
+          outputTensorDesc_(outputTensorDesc), attrs_() {
+    }
 
-public:
+  public:
     std::string opName_;
     std::vector<uint32_t> inputInstanceNum_;
     std::vector<uint32_t> outputInstanceNum_;
@@ -64,7 +67,7 @@ public:
 };
 
 class InferShapeContextFaker : public OpInferShapeContextBuilder {
-public:
+  public:
     InferShapeContextFaker& SetOpType(const std::string opType);
 
     /* only one can be choosed from IrInstanceNum */
@@ -106,16 +109,18 @@ public:
         OpInferShapeContextBuilder::AppendAttr(attr);
         return *this;
     }
-    InferShapeContextFaker& Attr(const std::string& attrName, const std::vector<ge::AscendString>& attr) {
+    InferShapeContextFaker& Attr(const std::string& attrName,
+                                 const std::vector<ge::AscendString>& attr) {
         OpInferShapeContextBuilder::AppendAttr(attr);
         return *this;
     }
-    InferShapeContextFaker& Attr(const std::string& attrName, const std::vector<std::vector<int64_t>>& attr) {
+    InferShapeContextFaker& Attr(const std::string& attrName,
+                                 const std::vector<std::vector<int64_t>>& attr) {
         OpInferShapeContextBuilder::AppendAttr(attr);
         return *this;
     }
 
-    InferShapeContextFaker& InputTensors(const std::vector<Tensor *>& inputTensors);
+    InferShapeContextFaker& InputTensors(const std::vector<Tensor*>& inputTensors);
 
     ContextHolder<InferShapeContext> Build();
 };

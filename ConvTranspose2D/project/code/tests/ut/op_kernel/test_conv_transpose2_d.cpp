@@ -59,12 +59,14 @@ TEST_F(ConvTranspose2DKernelTest, test_kernel_run)
     constexpr size_t wByteSize = 144 * 4;
     constexpr size_t bByteSize = 4 * 4;
     constexpr size_t yByteSize = 400 * 4;
-    std::vector<float> xHost(256, 1);
-    std::vector<float> wHost(144, 1);
-    std::vector<float> bHost(4, 1);
-    std::vector<float> yHost(400, 0);
+    std::vector<uint8_t> xHost(xByteSize);
+    std::vector<uint8_t> wHost(wByteSize);
+    std::vector<uint8_t> bHost(bByteSize);
+    std::vector<uint8_t> yHost(yByteSize);
     
     
+    ASSERT_NE(std::getenv("SAMPLE_DIR"), nullptr);
+    const std::string root = std::getenv("SAMPLE_DIR");
     uint8_t* x = (uint8_t*)AscendC::GmAlloc(xByteSize);
     uint8_t* w = (uint8_t*)AscendC::GmAlloc(wByteSize);
     uint8_t* b = (uint8_t*)AscendC::GmAlloc(bByteSize);
@@ -72,9 +74,9 @@ TEST_F(ConvTranspose2DKernelTest, test_kernel_run)
     uint8_t* workspace = (uint8_t*)AscendC::GmAlloc(32);
     uint8_t* tiling = (uint8_t*)AscendC::GmAlloc(tilingDataSize);
     
-    memcpy(x, xHost.data(), xByteSize);
-    memcpy(w, wHost.data(), wByteSize);
-    memcpy(b, bHost.data(), bByteSize);
+    { std::ifstream f(root + "/input/x.bin", std::ios::binary); ASSERT_TRUE(f.good()); f.read(reinterpret_cast<char*>(x), 1024); ASSERT_EQ(f.gcount(), 1024); }
+    { std::ifstream f(root + "/input/w.bin", std::ios::binary); ASSERT_TRUE(f.good()); f.read(reinterpret_cast<char*>(w), 576); ASSERT_EQ(f.gcount(), 576); }
+    { std::ifstream f(root + "/input/b.bin", std::ios::binary); ASSERT_TRUE(f.good()); f.read(reinterpret_cast<char*>(b), 16); ASSERT_EQ(f.gcount(), 16); }
     
     // TODO: 以下 tilingData 字段基于初始模板的 TilingData 结构。
     //       修改 TilingData 结构后请更新字段名和赋值：
@@ -96,7 +98,7 @@ TEST_F(ConvTranspose2DKernelTest, test_kernel_run)
     
     // 将 output 数据保存到 bin 文件供 compare_data.py 比对
     memcpy(yHost.data(), y, yByteSize);
-    { std::ofstream _ofs("float32_output_conv_transpose2_d_0.bin", std::ios::binary); _ofs.write(reinterpret_cast<const char*>(yHost.data()), yByteSize); }
+    { std::ofstream _ofs((root + "/output/y.bin"), std::ios::binary); _ofs.write(reinterpret_cast<const char*>(yHost.data()), yByteSize); }
     
     AscendC::GmFree(x);
     AscendC::GmFree(w);

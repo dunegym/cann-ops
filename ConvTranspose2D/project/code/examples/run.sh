@@ -1,30 +1,11 @@
 #!/bin/bash
-# conv_transpose2_d 算子调用示例执行脚本
-
-set -e
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BUILD_DIR="${SCRIPT_DIR}/build"
-
-echo "========================================"
-echo "conv_transpose2_d 算子调用示例"
-echo "========================================"
-
-if [ -z "$ASCEND_HOME_PATH" ]; then
-    export ASCEND_HOME_PATH=/usr/local/Ascend/cann
-fi
-
-export LD_LIBRARY_PATH=${ASCEND_HOME_PATH}/lib64:${LD_LIBRARY_PATH}
-
-mkdir -p "${BUILD_DIR}"
-cd "${BUILD_DIR}"
-cmake ..
-make -j$(nproc)
-
-echo "执行调用示例..."
-cd bin
-./test_aclnn_conv_transpose2_d
-
-echo "========================================"
-echo "执行完成"
-echo "========================================"
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+: "${ASCEND_HOME_PATH:?source the CANN set_env.sh first}"
+export ASCEND_CUSTOM_OPP_PATH="$ROOT/build/packages/vendors/conv_transpose2_d_custom${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
+export LD_LIBRARY_PATH="$ROOT/build/packages/vendors/conv_transpose2_d_custom/op_api/lib:$ASCEND_HOME_PATH/lib64:${LD_LIBRARY_PATH:-}"
+cmake -S "$ROOT/examples" -B "$ROOT/examples/build"
+cmake --build "$ROOT/examples/build" --parallel "${CANNJUDGE_COMPILE_JOBS:-4}"
+python3 "$ROOT/samples/sample.py" generate --directory "$ROOT/samples/build"
+"$ROOT/examples/build/sample" "$ROOT/samples/build" "${DEVICE_ID:-0}"
+python3 "$ROOT/samples/sample.py" verify --directory "$ROOT/samples/build"
