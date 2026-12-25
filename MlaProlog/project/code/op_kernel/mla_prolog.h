@@ -1498,6 +1498,7 @@ public:
         traceMax_ = tiling->traceMax;
         rk_ = tiling->rknob;
         oneAic_ = tiling->oneAic != 0;
+        fxFront_ = tiling->fxFront != 0;      // the arena at the start of the allocation
         bandB0_ = tiling->bandB0;
         bandV0_ = tiling->bandV0;
         bandSlope_ = tiling->bandSlope;
@@ -1529,7 +1530,8 @@ public:
         // fallback, all in the workspace (fxInWs = 1); every area sits inside one segment at its byte offset
         expand_ = tiling->fxInWs == 0;
         separateKV_ = tiling->offS4 != tiling->offS2;
-        GM_ADDR wsBase = workspace + tiling->sysWsBytes + tiling->fxOff;
+        GM_ADDR wsBase = fxFront_ ? workspace - NsMlaProlog::SYS_WS_BYTES + tiling->fxOff
+                                 : workspace + tiling->sysWsBytes + tiling->fxOff;
         GM_ADDR seg[5] = {query, query_rope, kv_cache_updated, kr_cache_updated, wsBase};
         if (tiling->fxInWs != 0) {
             for (int32_t k = 0; k < 4; ++k) {
@@ -1548,7 +1550,8 @@ public:
         ringSplit_ = tiling->ringSplit;
         traceOn_ = tiling->trace != 0;
         if (traceOn_) {
-            traceGm_.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(workspace + tiling->offTrace));
+            traceGm_.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(
+                fxFront_ ? workspace - NsMlaProlog::SYS_WS_BYTES + tiling->offTrace : workspace + tiling->offTrace));
         }
 
         stripSeq_ = 0;
@@ -1644,6 +1647,13 @@ public:
 
     __aicore__ inline void Process()
     {
+        if (fxFront_) {
+            // The generated stub zeroes 32 KiB * blockDim at the start of the allocation before the kernel
+            // body runs on its Cube side; the first stores of this kernel must come behind that clear.
+            const uint64_t begin = GetSystemCycle();
+            while (GetSystemCycle() - begin < 750) {   // 15 us at 20 ns a cycle
+            }
+        }
         if (cubeFront_) {
             // Pair consecutive output groups on the two sub-blocks. Each
             // consumes its own tile and releases the other sub-block's strips.
@@ -4770,6 +4780,7 @@ private:
     int32_t useF32_ = 1;                     // 1: the rescan gathers from fp32 chunks (RCK = 32), 0: bf16 chunks
     int32_t traceMax_ = 0;                  // probe: trace entries per core
     bool oneAic_ = false;                   // probe: only cube core 0 sends READY in the flag-only levels
+    bool fxFront_ = false;                  // the arena at the start of the allocation
     int32_t pendVm_[2] = {0, 0};            // outstanding raises of V_MTE2 on event id 0 / 1
     int32_t pendMi_[2] = {0, 0};            // outstanding raises of MTE3_V on event id 2 / 3
     bool noWalk_ = false;

@@ -94,6 +94,7 @@ struct MlaPrologTilingData {
     int32_t trace = 0;           // probe: 1 = cores write progress codes to the end of the workspace
     int64_t offTrace = 0;        // byte offset of the progress trace from the workspace base
     int32_t rknob = 0;          // mode word of the rescan pass
+    int32_t fxFront = 0;        // the arena of the Cube + band kernel at the start of the allocation
 };
 
 #endif

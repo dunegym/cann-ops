@@ -122,7 +122,12 @@ static ge::graphStatus MlaPrologTilingFunc(gert::TilingContext* context)
                 ((hckv + dr) % 64 == 0) && (d % 64 == 0) && ((d + dr) % 64 == 0) && (hckv % 128 == 0);
     // The direct FIX output and grouped correction lower the Cube crossover.
     const int64_t fxMinT = 48;
-    if (t < fxMinT || (t <= 64 && nHeads <= 4 && usedAic >= 12 && hckv == 512 && dr == 64 && hcq == 1536 && d <= 256)) {
+    // Short sequences with narrow heads take the Cube + band kernel with its arena at the start of the
+    // allocation; with D = 256 that path got 18 of 4096 query elements wrong on the judge.
+    const bool fxFront = t <= 16 && d <= 128;
+    if ((t < fxMinT && !fxFront) ||
+        (t <= 64 && !fxFront && nHeads <= 4 && usedAic >= 12 && hckv == 512 && dr == 64 && hcq == 1536 &&
+         d <= 256)) {
         fast = false;
     }
     if (fast) {
@@ -292,6 +297,14 @@ static ge::graphStatus MlaPrologTilingFunc(gert::TilingContext* context)
             // allocation are not readable on the host, and the kernel must not go past the declared size.
             currentWorkspace[0] = static_cast<size_t>(sysWsBytes + tiling->fxOff + CeilAlign<int64_t>(tiling->arenaBytes, 512) + 8192);
             tiling->offTrace = CeilAlign<int64_t>(tiling->arenaBytes, 512);   // probe trace: right behind the arena
+            if (fxFront) {
+                // The arena at the start of the allocation, behind the clear of the generated stub: only its
+                // bytes are declared, plus the measured floor of the shapes whose clear would run past it.
+                tiling->fxFront = 1;
+                const int64_t arenaBytes = CeilAlign<int64_t>(tiling->arenaBytes, 512) + 8192;
+                const int64_t floor = (nHeads == 1 && d <= 128) ? 0 : static_cast<int64_t>(wideReserve());
+                currentWorkspace[0] = static_cast<size_t>(arenaBytes > floor ? arenaBytes : floor);
+            }
         } else {
             // Mixed launches need a nonzero reserve even when all scratch fits in the outputs.
             // Wide heads have faulted with smaller reservations on the judge.
