@@ -64,11 +64,14 @@ void check(int t, int heads, int d, int cache, int cores) {
     }
     // T <= 16 and D <= 128: the Cube + band kernel; its arena at the start of the workspace allocation when the
     // outputs are too small for it
-    assert(ctx.key == (cache > 8192 ||
-                       (!(t <= 16 && d <= 128) && (t < 48 || (t <= 64 && heads <= 4)))));
-    assert(m.fxFront == ((t <= 16 && d <= 128 && cache <= 8192 && m.fxInWs != 0) ? 1 : 0));
+    assert(ctx.key == (cache > 8192 || (t < 48 && heads > 4)));
+    assert(m.fxFront == ((t <= 64 && heads <= 4 && cache <= 8192 && m.fxInWs != 0) ? 1 : 0));
     if (m.fxFront != 0) {
         assert(ctx.ws >= m.arenaBytes);
+    }
+    if (m.fxFront != 0 && cores * 1 < 24) {
+        assert(m.c4Blocks == (t <= 64 && heads <= 4 && m.rowBlocks * m.c1Blocks + m.rowBlocks * 5 > cores &&
+                              m.rowBlocks * m.c1Blocks + m.rowBlocks * 4 <= cores) ? 4 : 5);
     }
     if (ctx.key == 1) {
         if (heads <= 2 && cores >= 17 && t >= 32 && t <= 64 && t % 8 == 0)
@@ -81,7 +84,8 @@ void check(int t, int heads, int d, int cache, int cores) {
     assert(m.offS2 + 2LL * t * std::max(576, heads * (d + 64)) <= m.offS1);
     assert(m.offRing + m.ringSplit * ring <= m.arenaBytes);
     if (m.offS4 != m.offS2) {
-        assert(!m.fxInWs && m.offS4 >= m.offRing + m.ringSplit * ring);
+        // the shapes with the arena at the allocation start keep S4 apart from S2 as well
+        assert((!m.fxInWs || m.fxFront != 0) && m.offS4 >= m.offRing + m.ringSplit * ring);
         assert(m.offS4 + 2LL * t * 576 <= m.arenaBytes);
     }
     if (m.fxInWs) {

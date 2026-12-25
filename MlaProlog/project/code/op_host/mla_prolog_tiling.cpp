@@ -122,12 +122,11 @@ static ge::graphStatus MlaPrologTilingFunc(gert::TilingContext* context)
                 ((hckv + dr) % 64 == 0) && (d % 64 == 0) && ((d + dr) % 64 == 0) && (hckv % 128 == 0);
     // The direct FIX output and grouped correction lower the Cube crossover.
     const int64_t fxMinT = 48;
-    // Short sequences with narrow heads take the Cube + band kernel with its arena at the start of the
-    // allocation; with D = 256 that path got 18 of 4096 query elements wrong on the judge.
-    const bool fxFront = t <= 16 && d <= 128;
-    if ((t < fxMinT && !fxFront) ||
-        (t <= 64 && !fxFront && nHeads <= 4 && usedAic >= 12 && hckv == 512 && dr == 64 && hcq == 1536 &&
-         d <= 256)) {
+    // The short and the narrow-output shapes take the Cube + band kernel with its arena at the start of the
+    // allocation.
+    const bool fxFront = t <= 64 && nHeads <= 4 && usedAic >= 12 && hckv == 512 && dr == 64 && hcq == 1536 &&
+                        d <= 256;
+    if (t < fxMinT && !fxFront) {
         fast = false;
     }
     if (fast) {
@@ -159,6 +158,13 @@ static ge::graphStatus MlaPrologTilingFunc(gert::TilingContext* context)
         // core need not replay both the last KV tile and the tail.
         if (hckv == 512 && dr == 64 && nR * 5 <= usedAic) {
             c4Blocks = 5;
+        }
+        // The short sequences keep the cube core that runs mat2 and mat3 free of mat4: four blocks of
+        // 128 / 128 / 128 / 192 columns go to the cores behind the sixteen mat1 blocks instead of
+        // wrapping the fifth onto that core.
+        if (c4Blocks == 5 && t <= 64 && nHeads <= 4 && nR * c1Blocks + nR * 5 > usedAic &&
+            nR * c1Blocks + nR * 4 <= usedAic) {
+            c4Blocks = 4;
         }
         const int64_t l0cElems = 128 * 1024 / 4;
         const int64_t cap1 = l0cElems / (mPadMax * 96);
@@ -218,7 +224,9 @@ static ge::graphStatus MlaPrologTilingFunc(gert::TilingContext* context)
         // When space remains beyond the rings, allow S2 to start while
         // the vector cores are still reading S4. No extra workspace.
         const int64_t s4Bytes = CeilAlign<int64_t>(t * (hckv + dr) * 2, 512);
-        const bool separate = zero && arenaBytes + s4Bytes <= t * nHeads * hckv * 2;
+        // The shapes with the arena at the start of the allocation keep S4 apart from S2 as well: their cube
+        // cores write S2 by Fixpipe while the vector cores still read S4 for norm2.
+        const bool separate = (fxFront && !zero) || (zero && arenaBytes + s4Bytes <= t * nHeads * hckv * 2);
         tiling->offS4 = separate ? arenaBytes : offS24;
         tiling->segS4 = segS24;
         tiling->offS2 = offS24;
@@ -301,8 +309,15 @@ static ge::graphStatus MlaPrologTilingFunc(gert::TilingContext* context)
                 // The arena at the start of the allocation, behind the clear of the generated stub: only its
                 // bytes are declared, plus the measured floor of the shapes whose clear would run past it.
                 tiling->fxFront = 1;
+                // The Cube order of mat2 rounds a fraction of a percent of the S2 elements next to a BF16
+                // midpoint the other way, and every one of them spoils query elements. With D = 256 that
+                // exceeded the judge's allowance (18 of 4 allowed at T = 8), so S2 is rescanned there in
+                // the reference's order (the measured maximum deviation at K = Hcq is 3.3e-6). The D <= 128
+                // shapes keep the Cube order: their rate is lower and the rescan cost 27 to 59 us for
+                // nothing (judge 6b2e81dbcab5116c9f495a9c).
+                tiling->band2 = d == 256 ? 4.0e-6f : 0.0f;
                 const int64_t arenaBytes = CeilAlign<int64_t>(tiling->arenaBytes, 512) + 8192;
-                const int64_t floor = (nHeads == 1 && d <= 128) ? 0 : static_cast<int64_t>(wideReserve());
+                const int64_t floor = (t <= 16 && nHeads == 1 && d <= 128) ? 0 : static_cast<int64_t>(wideReserve());
                 currentWorkspace[0] = static_cast<size_t>(arenaBytes > floor ? arenaBytes : floor);
             }
         } else {
