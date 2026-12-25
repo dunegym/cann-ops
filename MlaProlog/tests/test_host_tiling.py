@@ -62,7 +62,14 @@ void check(int t, int heads, int d, int cache, int cores) {
         assert(m.wsMat1Off == 0 && m.wsMat2Off == 0);
         return;
     }
-    assert(ctx.key == (t < 48 || (t <= 64 && heads <= 4) || cache > 8192));
+    // T <= 16 and D <= 128: the Cube + band kernel; its arena at the start of the workspace allocation when the
+    // outputs are too small for it
+    assert(ctx.key == (cache > 8192 ||
+                       (!(t <= 16 && d <= 128) && (t < 48 || (t <= 64 && heads <= 4)))));
+    assert(m.fxFront == ((t <= 16 && d <= 128 && cache <= 8192 && m.fxInWs != 0) ? 1 : 0));
+    if (m.fxFront != 0) {
+        assert(ctx.ws >= m.arenaBytes);
+    }
     if (ctx.key == 1) {
         if (heads <= 2 && cores >= 17 && t >= 32 && t <= 64 && t % 8 == 0)
             assert(false && "missing narrow Cube schedule");
