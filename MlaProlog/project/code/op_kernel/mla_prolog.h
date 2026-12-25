@@ -1530,6 +1530,7 @@ public:
         // fallback, all in the workspace (fxInWs = 1); every area sits inside one segment at its byte offset
         expand_ = tiling->fxInWs == 0;
         separateKV_ = tiling->offS4 != tiling->offS2;
+        directSmall_ = fxFront_ && !expand_ && d_ <= 128 && stopLevel_ == 0;
         GM_ADDR wsBase = fxFront_ ? workspace - NsMlaProlog::SYS_WS_BYTES + tiling->fxOff
                                  : workspace + tiling->sysWsBytes + tiling->fxOff;
         GM_ADDR seg[5] = {query, query_rope, kv_cache_updated, kr_cache_updated, wsBase};
@@ -1647,13 +1648,9 @@ public:
 
     __aicore__ inline void Process()
     {
-        if (fxFront_) {
-            // The generated stub zeroes 32 KiB * blockDim at the start of the allocation before the kernel
-            // body runs on its Cube side; the first stores of this kernel must come behind that clear.
-            const uint64_t begin = GetSystemCycle();
-            while (GetSystemCycle() - begin < 750) {   // 15 us at 20 ns a cycle
-            }
-        }
+        // The generated stub zeroes 32 KiB * blockDim at the start of the allocation before the kernel body
+        // runs on its Cube side; the first store of this kernel into that area is a Fixpipe output, tens of
+        // microseconds behind the entry, so it needs no entry wait.
         if (cubeFront_) {
             // Pair consecutive output groups on the two sub-blocks. Each
             // consumes its own tile and releases the other sub-block's strips.
@@ -2335,7 +2332,7 @@ private:
                 int32_t ns = 1;
                 int32_t w = 0;
                 Mat2Tile(c, cols, ns, w);
-                if (DirectS2()) {
+                if (DirectS2() || directSmall_) {
                     if (!countOnly_) {
                         for (int32_t j = 0; j < ns; ++j) {
                             const int64_t col = static_cast<int64_t>(h) * cols + c + j * w;
@@ -2349,7 +2346,7 @@ private:
                 }
                 c += ns * w;
             }
-            if (expand_) {
+            if (expand_ || directSmall_) {
                 continue;
             }
             // the vector cores store S2 from these strips before mat3 reads it
@@ -2360,6 +2357,24 @@ private:
             if (!countOnly_) {
                 for (int32_t c = 0; c < static_cast<int32_t>(hckv_); c += 128) {
                     CubeTile(s2Gm_, row0 * cols2_ + static_cast<int64_t>(h) * cols, cols2_, wUkGm_,
+                             static_cast<int64_t>(h) * d_ * hckv_ + c, hckv_, mCur, 128,
+                             static_cast<int32_t>(d_), strip3_, (row0 * nHeads_ + h) * hckv_ + c);
+                }
+            }
+        }
+        if (directSmall_ && !countOnly_) {
+            // S2 of this core's heads is in GM once the FIX pipe has landed: one READY for the vector cores
+            // (they only rotate the RoPE columns), then mat3 reads the same rows.
+            SignalVecAiv(readyId_);
+            for (int32_t task = core_; task < tasks; task += P_) {
+                const int32_t h = task % nHeads_;
+                const int64_t row0 = static_cast<int64_t>(task / nHeads_) * rowsPer_;
+                const int32_t mCur = RowCount(row0);
+                if (mCur <= 0) {
+                    continue;
+                }
+                for (int32_t c = 0; c < static_cast<int32_t>(hckv_); c += 128) {
+                    CubeTile(s2Gm_, row0 * cols2_ + static_cast<int64_t>(h) * (d_ + dr_), cols2_, wUkGm_,
                              static_cast<int64_t>(h) * d_ * hckv_ + c, hckv_, mCur, 128,
                              static_cast<int32_t>(d_), strip3_, (row0 * nHeads_ + h) * hckv_ + c);
                 }
@@ -4003,7 +4018,7 @@ private:
     {
         const int32_t cols = static_cast<int32_t>(d_ + dr_);
         const int32_t tasks = nR_ * static_cast<int32_t>(nHeads_);
-        if (DirectS2()) {
+        if (DirectS2() || (directSmall_ && aicOfAiv_ < tasks)) {
             CrossCoreWaitFlag(readyId_);
         }
         for (int32_t task = aicOfAiv_; !DirectS2() && task < tasks; task += P_) {
@@ -4017,8 +4032,10 @@ private:
                 int32_t ns = 1;
                 int32_t w = 0;
                 Mat2Tile(c, cols, ns, w);
-                for (int32_t s = 0; s < ns; ++s) {
-                    ConsumeTile(2, row0, mCur, w, strip2_, c + s * w, h);
+                if (!directSmall_) {
+                    for (int32_t s = 0; s < ns; ++s) {
+                        ConsumeTile(2, row0, mCur, w, strip2_, c + s * w, h);
+                    }
                 }
                 c += ns * w;
             }
@@ -4029,7 +4046,7 @@ private:
             }
             // both sub-blocks have stored their part of S2 before the cube core reads it (the cube core waits for
             // both F_S2); the barrier between the sub-blocks is a probe switch
-            if (noPeer_ == 0) {
+            if (noPeer_ == 0 && !directSmall_) {     // S2 came from the cube core: nothing to hand over
                 Trace(0xBB00, static_cast<uint32_t>(task));
                 SetFlag<HardEvent::MTE3_S>(EVENT_ID1);
                 WaitFlag<HardEvent::MTE3_S>(EVENT_ID1);
@@ -4037,7 +4054,7 @@ private:
                 CrossCoreWaitFlag(F_PEER);
             }
             Trace(0xBC00, static_cast<uint32_t>(task));
-            if (!balanced_ || subId_ == 0) { // the peer barrier above: both parts of S2 are stored
+            if (!directSmall_ && (!balanced_ || subId_ == 0)) { // the peer barrier above: both parts of S2 are stored
                 SignalCross(0x2, F_S2);
             }
             const int32_t half = (mCur + 1) >> 1;
@@ -4414,8 +4431,11 @@ private:
         }
         if (DirectS2()) {
             PipeBarrier<PIPE_ALL>();
-            StageMat4Aiv();
         }
+        // The mat4 strips follow the mat1 strips of the same cube core's ring, and on the short sequences
+        // they come from the cube cores without a mat1 tile: both are consumed before the barrier, so
+        // norm2 runs beside the cube core's mat2 / mat3 instead of ahead of mat2.
+        StageMat4Aiv();
         Trace(0xB400, 0);
         SyncVectors();
         Trace(0xB500, 0);
@@ -4434,10 +4454,6 @@ private:
             return;                             // probe: 62 / 64 = nothing after norm1
         }
         Trace(0xB700, 0);
-        if (!DirectS2()) {
-            StageMat4Aiv();
-            SyncVectors();
-        }
         Trace(0xB800, 1);
         if (stopLevel_ >= 3) {
             return;
@@ -4781,6 +4797,7 @@ private:
     int32_t traceMax_ = 0;                  // probe: trace entries per core
     bool oneAic_ = false;                   // probe: only cube core 0 sends READY in the flag-only levels
     bool fxFront_ = false;                  // the arena at the start of the allocation
+    bool directSmall_ = false;              // the short sequences with D <= 128: S2 by Fixpipe, no ring trip
     int32_t pendVm_[2] = {0, 0};            // outstanding raises of V_MTE2 on event id 0 / 1
     int32_t pendMi_[2] = {0, 0};            // outstanding raises of MTE3_V on event id 2 / 3
     bool noWalk_ = false;
