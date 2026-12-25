@@ -495,7 +495,9 @@ private:
             if (split) {
                 SyncVectors();
                 LocalTensor<float> panel = ubBuf_.Get<float>()[OFF_CACHE_IDX / 4];
-                const int32_t capacity = stage ? static_cast<int32_t>(nHeads_ * hckv_ / (2 * CGB)) : groups;
+                // The fp32 panels of one round must fit into Query (N * 512 bf16 a row): 4 * N groups.
+                const int32_t capacity = (stage || s1InWs_)
+                    ? static_cast<int32_t>(nHeads_ * hckv_ / (2 * CGB)) : groups;
                 for (int32_t begin = 0; begin < groups; begin += capacity) {
                     if (begin > 0) {
                         SyncVectors();
