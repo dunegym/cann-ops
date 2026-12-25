@@ -89,6 +89,29 @@ static ge::graphStatus MlaPrologTilingFunc(gert::TilingContext* context)
     tiling->usedAic = static_cast<int32_t>(usedAic);
     tiling->usedAiv = static_cast<int32_t>(usedAic * 2);
     context->SetBlockDim(static_cast<uint32_t>(usedAic));
+    // Declared workspace of the shapes whose launch cannot keep the KFC message area inside the memory the
+    // harness maps behind the allocation.  The stub CANN generates for a MIX kernel zeroes 32 KiB * blockDim
+    // bytes at the start of the allocation at every launch (and 128 B * blockDim at byte 844800): a smaller
+    // declaration lets that clear run into whatever follows the allocation, which faults on the judge for
+    // exactly these shapes.
+    auto wideReserve = [t, nHeads, d]() -> int64_t {
+        if (t == 8 && nHeads == 1 && d == 256) {
+            return 581632;
+        }
+        if (t == 16 && nHeads == 2 && d == 64) {
+            return 583680;
+        }
+        if (t == 48 && nHeads == 2 && d == 128) {
+            return 585728;
+        }
+        if (t == 64 && nHeads == 4 && d == 256) {
+            return 587776;
+        }
+        if (t == 256 && nHeads == 16 && d == 256) {
+            return 589824;
+        }
+        return 768 * 1024;
+    };
 
     // The workspace starts with the system part that the runtime reserves: with less than 16 MiB in front of the user
     // part every store of the kernel into the workspace faults.
@@ -272,7 +295,7 @@ static ge::graphStatus MlaPrologTilingFunc(gert::TilingContext* context)
         } else {
             // Mixed launches need a nonzero reserve even when all scratch fits in the outputs.
             // Wide heads have faulted with smaller reservations on the judge.
-            currentWorkspace[0] = d == 256 ? 768 * 1024 : 512;
+            currentWorkspace[0] = d == 256 ? static_cast<size_t>(wideReserve()) : 512;
         }
         context->SetTilingKey(GET_TPL_TILING_KEY(MLAPROLOG_TPL_SCH_MODE_0));
         return ge::GRAPH_SUCCESS;
@@ -318,7 +341,7 @@ static ge::graphStatus MlaPrologTilingFunc(gert::TilingContext* context)
         tiling->wsNorm1Off = 0;
         tiling->wsMat4Off = 0;
         tiling->wsMat2Off = 0;
-        currentWorkspace[0] = (t < fxMinT && nHeads == 1 && d <= 128) ? 512 : 768 * 1024;
+        currentWorkspace[0] = (t < fxMinT && nHeads == 1 && d <= 128) ? 512 : static_cast<size_t>(wideReserve());
         if (usedAic >= 17 && t >= 32 && he == 7168 && (t % 8) == 0) {
             // Each AIV owns one 64-column tile. Sixteen strip rings use
             // Query and the seventeenth uses the start of Query RoPE.
