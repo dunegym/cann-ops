@@ -187,3 +187,19 @@ r1,6b2e810dcab5116c9f473001,0,,,,,,,,,,,,"1 Compile Error, 2 Skipped, 3 Skipped,
 pr_g,6b2e82abcab5116c9f4ba95f,10,4734.69483,317.7565,269.261,382.83183,283.53133,632.2715,554.33183,348.72033,538.90467,707.92467,699.16117,
 s1,6b2e847ccab5116c9f50a439,10,4150.256,221.85567,247.1605,310.512,261.697,331.5235,461.13533,363.24117,554.252,688.26083,710.618,
 s2,6b2e854acab5116c9f52c9e4,10,4029.58717,208.95767,232.91783,302.42567,254.105,309.196,456.0725,349.517,542.18433,676.77717,697.434,
+s3,6b2e8848cab5116c9f5ade99,7,,203.86733,222.38783,,,,499.64683,348.06367,551.61767,679.58683,699.6505,"3 Runtime Error, 4 Runtime Error, 5 Runtime Error"
+s4,6b2e896bcab5116c9f5e20ab,6,,219.681,230.4445,,,,481.7165,345.78033,541.31783,691.724,697.57733,"3 Runtime Error, 4 Runtime Error, 5 Runtime Error, 6 Wrong Answer"
+pr_h,6b2e8a3acab5116c9f605990,7,,202.84067,236.21133,,,,485.1295,352.22033,556.421,711.3075,690.187,"3 Runtime Error, 4 Runtime Error, 5 Runtime Error"
+pr_i,6b2e908acab5116c9f71e2aa,0,,,,,,,,,,,,"1 Time Limit Exceeded, 2 Skipped, 3 Skipped, 4 Skipped, 5 Skipped, 6 Skipped, 7 Skipped, 8 Skipped, 9 Skipped, 10 Skipped"
+pr_j,6b2e966bcab5116c9f83b61f,2,,219.69833,232.21967,,,,,,,,,"3 Runtime Error, 4 Runtime Error, 5 Runtime Error, 6 Time Limit Exceeded, 7 Skipped, 8 Skipped, 9 Skipped, 10 Skipped"
+s5,6b2e97f9cab5116c9f88dff6,0,,,,,,,,,,,,"1 Time Limit Exceeded, 2 Skipped, 3 Skipped, 4 Skipped, 5 Skipped, 6 Skipped, 7 Skipped, 8 Skipped, 9 Skipped, 10 Skipped"
+s5,6b2ea32acab5116c9faba60f,10,4262.37034,211.929,234.6925,306.582,266.20067,380.252,540.72133,351.721,545.27817,720.24867,704.745,
+s6first,6b2e9be4cab5116c9f95a70e,0,,,,,,,,,,,,"1 Skipped, 2 Skipped, 3 Skipped, 4 Skipped, 5 Time Limit Exceeded, 6 Skipped, 7 Skipped, 8 Skipped, 9 Skipped, 10 Skipped"
+s7,6b2ea3e0cab5116c9fade468,6,,213.84417,224.76467,,,333.75633,527.42417,354.77683,553.99067,680.69717,711.20783,"3 Runtime Error, 4 Runtime Error, 5 Wrong Answer, 6 Wrong Answer"
+s6,6b2ea497cab5116c9fb06764,8,,223.99583,234.9195,302.75517,247.48683,320.363,458.02183,342.45367,541.742,679.4005,686.03067,"5 Wrong Answer, 6 Wrong Answer"
+pr_k,6b2ea551cab5116c9fb2e877,4,,79.62517,92.05867,139.8995,140.763,182.66383,185.874,348.98717,541.09383,675.84367,709.3075,"1 Wrong Answer, 2 Wrong Answer, 3 Wrong Answer, 4 Wrong Answer, 5 Wrong Answer, 6 Wrong Answer"
+s9first,6b2eab1fcab5116c9fc6bd32,0,,,,,,,,,,,,"1 Unjudged, 2 Unjudged, 3 Unjudged, 4 Unjudged, 5 Unjudged, 6 Unjudged, 7 Unjudged, 8 Unjudged, 9 Unjudged, 10 Unjudged"
+s9,6b2eae2ccab5116c9fd01eba,3,,,284.65283,,,377.83767,,344.04717,535.28733,,704.9475,"1 Runtime Error, 2 Wrong Answer, 3 Runtime Error, 4 Runtime Error, 5 Wrong Answer, 6 Runtime Error, 9 Runtime Error"
+s9fix,6b2ebb04cab5116c9ff95140,6,,278.6755,290.56917,380.8345,323.3,384.70467,484.05617,349.55717,539.6775,683.0205,711.16083,"3 Wrong Answer, 4 Wrong Answer, 5 Wrong Answer, 6 Wrong Answer"
+k2,6b30d058cab5116c9fe2c088,10,4142.969,196.03467,224.33567,306.3325,281.89783,345.06033,492.86317,347.40683,548.74533,696.23467,704.058,
+k3,6b30d4e3cab5116c9ff30eaf,10,3952.658,187.0935,205.031,264.61417,218.109,339.887,444.32133,355.34733,544.662,700.828,692.76467,

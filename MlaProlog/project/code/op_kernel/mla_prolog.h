@@ -3079,6 +3079,12 @@ private:
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
     }
 
+    // Pack (a group of few lanes, NP * L <= 48): the operands of one k step are the NP * L lanes side by side
+    // ([panel][lane], the count padded to 32 bytes) instead of NP groups of 8 lanes, so a gather and a cast of
+    // a step move NP * L values instead of NP * 8.  The chain is the same (zero start, one MulAddDst a k, the
+    // panel sums folded in k order): the result is bit for bit the one of the padded form.  The flag is a
+    // runtime one: the rescan is inlined into its caller, and a second instantiation of it made the device
+    // compile 3.7 times longer.
     template <int32_t NP>
     __aicore__ inline void ReplayLanesI(const GlobalTensor<bfloat16_t>& aGm, int64_t aBase, int64_t lda,
                                         const GlobalTensor<bfloat16_t>& bGm, int64_t bBase, int64_t ldb, int32_t w,
@@ -3088,7 +3094,9 @@ private:
         LocalTensor<uint8_t> base = Ub()[OFF_WORK];
         LocalTensor<uint32_t> laneRow = Wu(W_LANES);
         LocalTensor<uint32_t> laneCol = Wu(W_LANES + LANES_CAP * 4);
-        const int32_t LP = (L + 7) & ~7;
+        const bool Pack = NP * L <= 48;                                   // few lanes: the packed operands
+        const int32_t LP = Pack ? ((NP * L + 7) & ~7) : ((L + 7) & ~7);   // a group's lanes, padded to 8
+        const int32_t NL = Pack ? LP : NP * LP;                          // lanes one MulAddDst covers
         // the distinct rows and 16-column blocks of the group's lanes
         int32_t rows[64];
         int32_t blks[64];
@@ -3138,14 +3146,15 @@ private:
         int32_t WB = 0;
         int32_t ST = 0;
         int32_t nPar = 0;
+        const int32_t scMax = Pack ? 64 : 8;         // k per gather batch: a whole iteration when packed
         for (int32_t t = 0; t < 2 && WB == 0; ++t) {
             const int32_t pn = cand[t];
             for (int32_t wb = forced != 0 ? forced : 64; wb >= 16; wb >>= 1) {
                 for (int32_t wa = forced != 0 ? forced : 256; wa >= wb; wa >>= 1) {
-                    for (int32_t sc = wb < 8 ? wb : 8; sc >= 1; sc >>= 1) {
-                        const int32_t tb = (NP * sc * LP * 4 + 63) & ~63;
+                    for (int32_t sc = wb < scMax ? wb : scMax; sc >= 1; sc >>= 1) {
+                        const int32_t tb = (sc * NL * 4 + 63) & ~63;
                         if (pn * NP * wb * rbTot + NP * R * wa * 2 <= 60 * 1024 &&
-                            5 * tb + (NP + 1) * LP * 4 + 512 <= 24 * 1024) {
+                            5 * tb + (Pack ? 5 * NL : (NP + 1) * LP) * 4 + 512 <= 24 * 1024) {
                             WA = wa;
                             WB = wb;
                             ST = sc;
@@ -3166,10 +3175,10 @@ private:
             nPar = 1;
             for (int32_t wb = 64; wb >= 16 && WB == 0; wb >>= 1) {
                 for (int32_t wa = 256; wa >= wb; wa >>= 1) {
-                    for (int32_t sc = wb < 8 ? wb : 8; sc >= 1; sc >>= 1) {
-                        const int32_t tb = (NP * sc * LP * 4 + 63) & ~63;
+                    for (int32_t sc = wb < scMax ? wb : scMax; sc >= 1; sc >>= 1) {
+                        const int32_t tb = (sc * NL * 4 + 63) & ~63;
                         if (NP * wb * rbTot + NP * R * wa * 2 <= 60 * 1024 &&
-                            5 * tb + (NP + 1) * LP * 4 + 512 <= 24 * 1024) {
+                            5 * tb + (Pack ? 5 * NL : (NP + 1) * LP) * 4 + 512 <= 24 * 1024) {
                             WA = wa;
                             WB = wb;
                             ST = sc;
@@ -3187,7 +3196,7 @@ private:
         Trace(0xC400, static_cast<uint32_t>(wide * 64 + (nPar - 1) * 32 + ST * 4 + (WB >= 64 ? 3 : WB / 16 - 1)));
         const int32_t SA = NP * R * WA * 2;
         const int32_t SB = NP * WB * rbTot;
-        const int32_t TB = (NP * ST * LP * 4 + 63) & ~63;   // a batch table / buffer (64-byte units keep gB aligned)
+        const int32_t TB = (ST * NL * 4 + 63) & ~63;   // a batch table / buffer (64-byte units keep gB aligned)
         LocalTensor<bfloat16_t> bB = base.ReinterpretCast<bfloat16_t>();
         LocalTensor<bfloat16_t> aB = base[nPar * SB].ReinterpretCast<bfloat16_t>();
         LocalTensor<uint8_t> top = Ub()[164 * 1024];
@@ -3197,46 +3206,58 @@ private:
         LocalTensor<bfloat16_t> gB = top[2 * TB + TB / 2].ReinterpretCast<bfloat16_t>();
         LocalTensor<float> fA = top[3 * TB].ReinterpretCast<float>();
         LocalTensor<float> fB = top[4 * TB].ReinterpretCast<float>();
+        const int32_t uA = Pack ? 2 * LP * 4 : (NP + 1) * LP * 4;          // byte offset of the lane vectors
         LocalTensor<float> sV = top[5 * TB].ReinterpretCast<float>();
-        LocalTensor<float> acc = top[5 * TB + NP * LP * 4].ReinterpretCast<float>();
-        LocalTensor<int32_t> lvecA = top[5 * TB + (NP + 1) * LP * 4].ReinterpretCast<int32_t>();
-        LocalTensor<int32_t> lvecB = top[5 * TB + (NP + 1) * LP * 4 + 256].ReinterpretCast<int32_t>();
+        LocalTensor<float> acc = top[5 * TB + NL * 4].ReinterpretCast<float>();
+        LocalTensor<int32_t> lvecA = top[5 * TB + uA].ReinterpretCast<int32_t>();
+        LocalTensor<int32_t> lvecB = top[5 * TB + uA + (Pack ? LP * 4 : 256)].ReinterpretCast<int32_t>();
+        // Pack only: the gather table and the values of the fold (lane l of panel p sits at p * L + l)
+        LocalTensor<int32_t> foldT = top[5 * TB + uA + 2 * LP * 4].ReinterpretCast<int32_t>();
+        LocalTensor<float> sVp = top[5 * TB + uA + 2 * LP * 4 + 64].ReinterpretCast<float>();
         for (int32_t l = 0; l < LP; ++l) {
-            if (l >= L) {
+            // Pack: entry l is (panel l / L, lane l % L) and carries its panel's offset itself
+            const int32_t pj = Pack ? l / L : 0;
+            const int32_t li = Pack ? l % L : l;
+            if (Pack ? l >= NP * L : l >= L) {
                 lvecA.SetValue(l, 0);
                 lvecB.SetValue(l, 0);
                 continue;
             }
-            const int32_t r = static_cast<int32_t>(laneRow.GetValue(lb + l));
-            const int32_t c = static_cast<int32_t>(bBase + static_cast<int64_t>(laneCol.GetValue(lb + l)));
+            const int32_t r = static_cast<int32_t>(laneRow.GetValue(lb + li));
+            const int32_t c = static_cast<int32_t>(bBase + static_cast<int64_t>(laneCol.GetValue(lb + li)));
             int32_t i = 0;
             while (rows[i] != r) {
                 ++i;
             }
-            lvecA.SetValue(l, i * WA * 2);
+            lvecA.SetValue(l, pj * (R * WA * 2) + i * WA * 2);
             i = 0;
             while (blks[i] != (c >> 4)) {
                 ++i;
             }
-            lvecB.SetValue(l, (wide ? (blks[i] - bmin) * 32 : i * WB * 32) + (c & 15) * 2);
+            lvecB.SetValue(l, pj * (WB * rbTot) + (wide ? (blks[i] - bmin) * 32 : i * WB * 32) + (c & 15) * 2);
+        }
+        if (Pack) {
+            for (int32_t l = 0; l < 8; ++l) {
+                foldT.SetValue(l, l * 4);
+            }
         }
         PipeBarrier<PIPE_ALL>();
-        // gather tables of one batch, entry (j, p, l) at (j * NP + p) * LP + l
-        for (int32_t q = 0; q < NP * ST; ++q) {
-            const int32_t pj = q % NP;
-            const int32_t j = q / NP;
+        // gather tables of one batch, entry (j, p, l) at (j * NP + p) * LP + l; Pack: (j, i) at j * LP + i
+        for (int32_t q = 0; q < (Pack ? ST : NP * ST); ++q) {
+            const int32_t pj = Pack ? 0 : q % NP;
+            const int32_t j = Pack ? q : q / NP;
             Adds(tA[q * LP], lvecA, pj * (R * WA * 2) + j * 2, LP);
             Adds(tB[q * LP], lvecB, pj * (WB * rbTot) + j * rbRow, LP);
         }
         PipeBarrier<PIPE_V>();
-        Duplicate(sV, 0.0f, NP * LP);
+        Duplicate(sV, 0.0f, NL);
         Duplicate(acc, 0.0f, LP);
         PipeBarrier<PIPE_V>();
         const bool noBar = (rk_ & 32) != 0;
-        const bool perPanel = (rk_ & 64) != 0;
-        const int32_t pieces = (NP * LP + 63) >> 6;
-        const int32_t nB = NP * ST * LP;
-        const int32_t nL = NP * LP;
+        const bool perPanel = (rk_ & 64) != 0 && !Pack;
+        const int32_t pieces = (NL + 63) >> 6;
+        const int32_t nB = ST * NL;
+        const int32_t nL = NL;
         const int32_t nIt = Q / WB;
         const int32_t nSb = WB / ST;
         const int32_t dbl = nPar - 1;                // 1 = two B chunk buffers
@@ -3261,7 +3282,9 @@ private:
                 }
                 PipeBarrier<PIPE_V>();
                 for (int32_t j = 0; j < ST; ++j) {
-                    if (sb + 1 == nSb && dbl != 0 && j == (ST >> 1) && i + 1 < nIt) {
+                    // the chunks of this iteration are free behind the casts of their only batch: the copy of
+                    // the next iteration starts with the steps instead of four steps before their end
+                    if (sb + 1 == nSb && dbl != 0 && j == (nSb == 1 ? 0 : (ST >> 1)) && i + 1 < nIt) {
                         CopyLanesI<NP>(aGm, aBase, lda, bGm, bBase, ldb, aB, bB, rows, blks, R, C, WA, K, WB, SB, rbTot,
                                        span, bmin, par ^ 1, i + 1, true);
                     }
@@ -3295,8 +3318,14 @@ private:
         // the panel sums in k order, then the fix-up of the image (one V_MTE2 raise of the last iteration is still
         // outstanding: it is the strip's "vector pipe is done" flag the caller accounts for)
         for (int32_t p = 0; p < NP; ++p) {
-            PipeBarrier<PIPE_V>();
-            Add(acc, acc, sV[p * LP], LP);
+            if (Pack) {                             // the lanes of panel p stand at p * L
+                Gather(sVp, sV, foldT.ReinterpretCast<uint32_t>(), static_cast<uint32_t>(p * L * 4), L);
+                PipeBarrier<PIPE_V>();
+                Add(acc, acc, sVp, L);
+            } else {
+                PipeBarrier<PIPE_V>();
+                Add(acc, acc, sV[p * LP], LP);
+            }
         }
         PipeBarrier<PIPE_ALL>();
         for (int32_t l = 0; l < L; ++l) {
