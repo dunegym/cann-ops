@@ -4,6 +4,7 @@
  */
 
 #include <algorithm>
+#include <cstddef>
 #include "register/op_def_registry.h"
 #include "op_common/log/log.h"
 #include "op_common/op_host/util/math_util.h"
@@ -28,6 +29,20 @@ constexpr int64_t MAX_OW_TILE = 8192;
 constexpr int64_t CUBE_MAC_THRESHOLD = 16384;
 constexpr int64_t MAX_WS_SLOT_BYTES = 3 * 1024 * 1024;
 constexpr int64_t MAX_TOTAL_WS_BYTES = 160 * 1024 * 1024;
+// The judge's time includes about 80 us per declared megabyte of workspace (2026-12-21).  The price that
+// makes each cost model choose the fastest tilings, the cost of a pixel chunk and of the mode-3 rounds were
+// measured on the judge (2026-12-27).
+constexpr double WS_US_PER_MB = 80.0 * 1;
+constexpr double WS_PRICE_FP16 = 1.144;
+constexpr double WS_PRICE_FP32 = 3;
+constexpr double CHUNK_FIXED_UNITS = 5000;
+constexpr double CHUNK_STEP_UNITS = 7000;
+constexpr double MODE3_UNITS = 110000;
+constexpr double L1W_WEIGHT = 0.25;
+constexpr double CUBE_WAVE_US = 4.2;
+constexpr double CUBE_SLOT_US_PER_KB_FP32 = 0.10;
+constexpr double CUBE_SLOT_US_PER_KB_FP16 = 0.05;
+constexpr int64_t CUBE_MIN_M = 32;
 
 static int64_t CalcAccElems(int64_t ohBatch, int64_t stride, int64_t qStride)
 {
@@ -177,7 +192,10 @@ static bool TrySetupDirectConvTiling(
     // Guard against excessive MAC expansion on sparse stride >= 2 kernels (e.g. k=3x3, s=2 has 16/9=1.78x MACs)
     if (stride >= 2) {
         const bool denseEnough = (kHEff * kWEff * s2 * 2) <= (kH * kW * 3);
-        const bool smallK3Ok = isFp16 && (stride == 2) && (cIn <= 64) && (wOut <= 256);
+        const int64_t guardMacs = n * cIn * hIn * wIn * cOut * kH * kW;
+        // an fp32 3x3 stride-2 kernel of at most 400 M MACs is also dense enough for this path
+        const bool smallK3Ok = (stride == 2) &&
+            ((isFp16 && cIn <= 64 && wOut <= 256) || (isFp32 && guardMacs <= 400LL * 1024LL * 1024LL));
         if (!denseEnough && !smallK3Ok) {
             return false;
         }
@@ -242,6 +260,11 @@ static bool TrySetupDirectConvTiling(
     if (globalWsXElems > 0x7FFFFFFFLL) {
         return false;
     }
+    // y mode (V4): the x image is packed into y[0, globalWsXElems), every AIC keeps the rows of its bands in L1
+    const int64_t yElems = n * cOut * hOut * wOut;
+    const bool yOk = globalWsXElems <= yElems;
+    constexpr int64_t L1_BYTES = 524288;
+    const int64_t l1YXBytes = L1_BYTES - L1B_BYTES - 16384;  // 16 KB of slack
 
     // Candidate coTile values (multiples of 16, or full cOut) keeping nPad = CeilDiv(coTile,16)*s2*16 <= 160
     int64_t coCands[5] = {};
@@ -297,7 +320,14 @@ static bool TrySetupDirectConvTiling(
     int64_t bestTotalTiles = 1;
     int64_t bestUsedAic = 1;
     int32_t bestTileOrder = 0;
+    int32_t bestYMode = 0;
+    int64_t bestWSplit = 0;
 
+    // y mode first; the V3 layout is only searched when y mode has no candidate
+    for (int32_t yMode = 1; yMode >= 0; --yMode) {
+    if ((yMode != 0 && !yOk) || (yMode == 0 && found)) {
+        continue;
+    }
     for (int32_t ci = 0; ci < numCoCands; ++ci) {
         const int64_t curCoTile = coCands[ci];
         const int64_t curCoBlks = CeilDiv(cOut, curCoTile);
@@ -321,6 +351,39 @@ static bool TrySetupDirectConvTiling(
             // FP32 keeps mBase <= 128 so AIV emitTransOff + yPhase stay well inside 192KB UB
             curMBase = (nPad <= 128) ? 128 : 96;
         }
+        // y mode tries several mBase values (the slot cap and its doubles up to the V3 value): its score balances the
+        // chunk count against the declared slots.  The V3 layout keeps its single value.
+        const int64_t mBaseFull = curMBase;
+        int64_t mbCands[4];
+        int32_t numMbCands = 0;
+        if (yMode != 0) {
+            // the result slots are declared: start from a slot of 1024 elements (2048 for the s^2 phases of stride >= 2)
+            const int64_t slotCap = (stride == 1) ? 1024 : 2048;
+            int64_t mbCap = (slotCap / nPad) / 16 * 16;
+            if (mbCap < 16) {
+                mbCap = 16;
+            }
+            for (int64_t m = mbCap; m <= mBaseFull && numMbCands < 4; m *= 2) {
+                mbCands[numMbCands++] = m;
+            }
+        }
+        if (numMbCands == 0) {
+            mbCands[numMbCands++] = mBaseFull;
+        }
+
+        const int64_t maxK1L1 = L1B_BYTES / (n1 * 512);
+        if (maxK1L1 < 1) {
+            continue;
+        }
+        const int64_t curWsWPerBlkElems = CeilAlign<int64_t>(c1Total * kHEff * kWEff * nPad * c0, 256);
+        if (curWsWPerBlkElems * curCoBlks > 0x7FFFFFFFLL) {
+            continue;
+        }
+
+        const int64_t qhAlign = alignElems / GcdInt64(alignElems, stride * wOut);
+        for (int32_t mbIdx = 0; mbIdx < numMbCands; ++mbIdx) {
+        curMBase = mbCands[mbIdx];
+        // Choose k1Base to fill L0A (32KB) and L0B (32KB) double buffers for this mBase
         const int64_t l0SlotElems = 32768 / elemBytes;
         int64_t curK1Base = std::min<int64_t>(
             l0SlotElems / (curMBase * c0),
@@ -331,111 +394,205 @@ static bool TrySetupDirectConvTiling(
         if (curK1Base < 1) {
             continue;
         }
-
-        const int64_t maxK1L1 = L1B_BYTES / (n1 * 512);
-        if (maxK1L1 < 1) {
-            continue;
-        }
-        const int64_t curWsWPerBlkElems = CeilAlign<int64_t>(c1Total * kHEff * kWEff * nPad * c0, 256);
         const int64_t curWsYSlotElems = CeilAlign<int64_t>(curMBase * nPad, 256);
-        if (curWsWPerBlkElems * curCoBlks > 0x7FFFFFFFLL) {
-            continue;
-        }
-
         int64_t prevQhTile = -1;
-        const int64_t qhAlign = alignElems / GcdInt64(alignElems, stride * wOut);
         for (int64_t rawQhBlks : qhBlkCands) {
-            const int64_t candQhBlks = std::min<int64_t>(rawQhBlks, qH);
-            if (candQhBlks <= 0) {
-                continue;
-            }
-            int64_t curQhTile = CeilDiv(qH, candQhBlks);
-            if (curQhTile < qH) {
-                if (cOut > 1 && ((hOut * wOut) % alignElems) != 0) {
-                    curQhTile = qH;
-                } else {
-                    curQhTile = std::min<int64_t>(qH, CeilAlign<int64_t>(curQhTile, qhAlign));
+                const int64_t candQhBlks = std::min<int64_t>(rawQhBlks, qH);
+                if (candQhBlks <= 0) {
+                    continue;
+                }
+                int64_t curQhTile = CeilDiv(qH, candQhBlks);
+                if (curQhTile < qH) {
+                    if (cOut > 1 && ((hOut * wOut) % alignElems) != 0) {
+                        curQhTile = qH;
+                    } else {
+                        curQhTile = std::min<int64_t>(qH, CeilAlign<int64_t>(curQhTile, qhAlign));
+                    }
+                }
+                if (curQhTile == prevQhTile) {
+                    continue;
+                }
+                prevQhTile = curQhTile;
+    
+                if (CeilAlign<int64_t>(curQhTile * qW, 16) > 65535) {
+                    continue;
+                }
+                const int64_t curQhBlks = CeilDiv(qH, curQhTile);
+                const int64_t curIhRealMax = std::min<int64_t>(hIn, curQhTile + (kHEff - 1) * effDil);
+                const int64_t curIhLoadMax = std::min<int64_t>(wsHStride, curIhRealMax + extraZeroRows);
+                const int64_t maxC1ByL1 = ((yMode != 0) ? l1YXBytes : L1A_BYTES) / (curIhLoadMax * wIn * 32);
+                const int64_t curC1L1 = std::min<int64_t>(c1Total, std::min<int64_t>(maxC1ByL1, maxC1ByK));
+                if (curC1L1 < 1) {
+                    continue;
+                }
+    
+                const int64_t k1PerC1L1 = curC1L1 * kHEff * kWEff;
+                const int64_t curK1L1 = std::min<int64_t>(
+                    k1PerC1L1, (maxK1L1 >= curK1Base) ? ((maxK1L1 / curK1Base) * curK1Base) : maxK1L1);
+                if (curK1L1 < 1) {
+                    continue;
+                }
+    
+                const int64_t curTotalTiles = n * curCoBlks * curQhBlks;
+                const int64_t curUsedAic = std::min<int64_t>(aicNum, curTotalTiles);
+                // y mode: bands (n, qh block) of the largest tile range, all channel blocks resident per band
+                int64_t curBandsPerAic = 0;
+                int64_t curL1FillElems = 0;
+                if (yMode != 0) {
+                    const int64_t tilesPerAic = CeilDiv(curTotalTiles, curUsedAic);
+                    const int64_t remTiles = curTotalTiles % curUsedAic;
+                    int64_t maxBands = 1;
+                    for (int64_t a = 0; a < curUsedAic; ++a) {
+                        const int64_t begin = a * tilesPerAic + ((a < remTiles) ? a : remTiles);
+                        const int64_t end = begin + tilesPerAic + ((a < remTiles) ? 1 : 0);
+                        const int64_t bands = (end - 1) / curCoBlks - begin / curCoBlks + 1;
+                        if (bands > maxBands) {
+                            maxBands = bands;
+                        }
+                    }
+                    curBandsPerAic = maxBands;
+                    curL1FillElems = curBandsPerAic * c1Total * curIhLoadMax * wIn * c0;
+                    // the final check below needs at least 8 used cores; a y candidate with fewer must not hide the V3 one
+                    if (curC1L1 < c1Total || curL1FillElems * elemBytes > l1YXBytes || curUsedAic < 8) {
+                        continue;
+                    }
+                }
+                const int64_t curWsBiasBytes = (tiling->hasBias != 0) ? (curCoBlks * CeilAlign<int64_t>(nPad, 64) * 4) : 0;
+                // y modes 2 and 3: the packed weights go through y and every AIC keeps the weights of all co
+                // blocks of its tile range in L1 next to its x bands (order 1: coBlk = tile % curCoBlks).  Mode 2
+                // packs them behind the image in the first phase; mode 3 packs them over the image once it is in
+                // L1 (two more global rounds).  As many whole co blocks as fit into y go there (wSplit); the rest
+                // and then the bias stay in the declared workspace.  W can exceed the image: 128 channels of 3x3
+                // weights are larger than a 32x32 image of 128 channels.
+                int32_t wMode = 1;
+                int64_t candWSplit = 0;
+                if (yMode != 0) {
+                    int64_t maxWb = 0;
+                    const int64_t tilesPerAicC = CeilDiv(curTotalTiles, curUsedAic);
+                    const int64_t remTilesC = curTotalTiles % curUsedAic;
+                    for (int64_t a = 0; a < curUsedAic; ++a) {
+                        const int64_t begin = a * tilesPerAicC + ((a < remTilesC) ? a : remTilesC);
+                        const int64_t end = begin + tilesPerAicC + ((a < remTilesC) ? 1 : 0);
+                        int64_t wb = curCoBlks;
+                        if (end - begin < curCoBlks) {
+                            const int64_t sBlk = begin % curCoBlks;
+                            const int64_t eBlk = (end - 1) % curCoBlks;
+                            wb = (sBlk <= eBlk) ? (eBlk - sBlk + 1) : (curCoBlks - sBlk + eBlk + 1);
+                        }
+                        if (wb > maxWb) {
+                            maxWb = wb;
+                        }
+                    }
+                    const int64_t l1NeedBytes =
+                        (curL1FillElems + maxWb * curWsWPerBlkElems) * elemBytes + maxWb * 1024;
+                    const int64_t wBlkBytes = curWsWPerBlkElems * elemBytes;
+                    const int64_t wBytes = curCoBlks * wBlkBytes;
+                    const int64_t yBytes = yElems * elemBytes;
+                    if (maxWb >= 1 && maxWb <= 16 && l1NeedBytes <= L1_BYTES - 16384) {
+                        if (globalWsXElems * elemBytes + wBytes + curWsBiasBytes <= yBytes) {
+                            wMode = 2;
+                            candWSplit = curCoBlks;
+                        } else if ((yBytes - curWsBiasBytes) / wBlkBytes >= curCoBlks) {
+                            wMode = 3;
+                            candWSplit = curCoBlks;
+                        } else if (yBytes / wBlkBytes >= 1) {
+                            wMode = 3;
+                            candWSplit = std::min(curCoBlks, yBytes / wBlkBytes);
+                        }
+                    }
+                }
+                const int64_t totalWsBytes =
+                    (globalWsXElems + curCoBlks * curWsWPerBlkElems + curUsedAic * 2 * curWsYSlotElems) * elemBytes +
+                    curWsBiasBytes;
+                if (totalWsBytes > MAX_TOTAL_WS_BYTES) {
+                    continue;
+                }
+    
+                // Order 0 (coBlk outer) maximizes L1B weight reuse across (n, qhBlk);
+                // Order 1 (n, qhBlk outer) maximizes L1A input reuse across coBlks.
+                const int32_t curOrder = (yMode != 0)
+                    ? 1
+                    : ((curWsWPerBlkElems >= curC1L1 * curIhLoadMax * wIn * c0 || curCoBlks <= 1) ? 0 : 1);
+                const int64_t waves = CeilDiv(curTotalTiles, aicNum);
+                const double mTotal = static_cast<double>(CeilAlign<int64_t>(curQhTile * qW, 16));
+                const double kTotal = static_cast<double>(c1Total * kHEff * kWEff * c0);
+                const double numMChunks = static_cast<double>(CeilDiv<int64_t>(curQhTile * qW, curMBase));
+                const double macWork = (mTotal * static_cast<double>(nPad) * kTotal) / (isFp16 ? 512.0 : 256.0);
+                const double l1XReloads = (curC1L1 < c1Total) ? numMChunks : 1.0;
+                const double l1WReloads = (curK1L1 < c1Total * kHEff * kWEff) ? numMChunks : 1.0;
+                const double l1XLoad = static_cast<double>(c1Total * curIhLoadMax * wIn * c0) * l1XReloads;
+                const double l1WLoad = static_cast<double>(c1Total * kHEff * kWEff * nPad * c0) * l1WReloads;
+                const double yEmitWork = static_cast<double>(curCoTile * s2) * static_cast<double>(curQhTile * qW);
+                const double loopOverhead = numMChunks * (256.0 + 32.0 * static_cast<double>(CeilDiv<int64_t>(c1Total * kHEff * kWEff, curK1Base)));
+                double pen = 1.0;
+                if (curC1L1 < c1Total) {
+                    pen *= 1.25;
+                }
+                if (curK1L1 < k1PerC1L1) {
+                    pen *= 1.15;
+                }
+                if (n1Co * 16 > curCoTile) {
+                    pen *= 1.0 + 0.25 * static_cast<double>(n1Co * 16 - curCoTile) / static_cast<double>(n1Co * 16);
+                }
+                double score = static_cast<double>(waves) * (macWork + (l1XLoad + l1WLoad) * 0.25 + yEmitWork * 0.5 + loopOverhead + 2048.0) * pen;
+                int32_t candYMode = yMode;
+                int64_t useWSplit = 0;
+                if (yMode != 0) {
+                    // no per-tile x loads; one L1 fill, two barriers, and the declared weights + slots are charged;
+                    // the tile range of one AIC counts, not the waves over the platform's cores (the slots follow the
+                    // used cores)
+                    const int64_t declaredBytes =
+                        (curCoBlks * curWsWPerBlkElems + curUsedAic * 2 * curWsYSlotElems) * elemBytes + curWsBiasBytes;
+                    // every pixel chunk is one Fixpipe / flag / emit round trip plus ceil(k1 / k1Base) LoadData + Mmad steps
+                // (device 2026-12-24: 1.6 us for 9 steps, 3.3 us for 18, in units of 16700 per us)
+                    const double tilesPerAic = static_cast<double>(CeilDiv<int64_t>(curTotalTiles, curUsedAic));
+                    const double chunkMac = static_cast<double>(std::min<int64_t>(curMBase, CeilAlign<int64_t>(curQhTile * qW, 16))) *
+                        static_cast<double>(nPad) * kTotal / (isFp16 ? 512.0 : 256.0);
+                    const double chunkFixed = CHUNK_FIXED_UNITS + CHUNK_STEP_UNITS * static_cast<double>(CeilDiv<int64_t>(c1Total * kHEff * kWEff, curK1Base));
+                    score = tilesPerAic * (numMChunks * (chunkMac + chunkFixed) + l1WLoad * L1W_WEIGHT + yEmitWork * 0.5) * pen +
+                        0.5 * static_cast<double>(curL1FillElems) + 80000.0 + (isFp16 ? WS_PRICE_FP16 : WS_PRICE_FP32) * static_cast<double>(declaredBytes);
+                    if (wMode >= 2) {
+                        // only the slots are declared when every co block is in y (the bias too), otherwise the
+                        // weights of the co blocks beyond wSplit, the bias and the slots; mode 3 pays two more
+                        // global rounds and the serial weight pack + load (about 110000 units = 6.6 us)
+                        const int64_t declaredBytes2 = (candWSplit < curCoBlks)
+                            ? ((curCoBlks - candWSplit) * curWsWPerBlkElems * elemBytes + curWsBiasBytes +
+                               curUsedAic * 2 * curWsYSlotElems * elemBytes)
+                            : (curUsedAic * 2 * curWsYSlotElems * elemBytes + 64);
+                        const double score2 = tilesPerAic * (numMChunks * (chunkMac + chunkFixed) + l1WLoad * L1W_WEIGHT + yEmitWork * 0.5) * pen +
+                            0.5 * static_cast<double>(curL1FillElems) + 80000.0 + ((wMode == 3) ? MODE3_UNITS : 0.0) +
+                            (isFp16 ? WS_PRICE_FP16 : WS_PRICE_FP32) * static_cast<double>(declaredBytes2);
+                        if (score2 < score) {
+                            score = score2;
+                            candYMode = wMode;
+                            useWSplit = candWSplit;
+                        }
+                    }
+                }
+    
+                if (!found || score < bestScore) {
+                    found = true;
+                    bestScore = score;
+                    bestYMode = candYMode;
+                    bestWSplit = useWSplit;
+                    bestCoTile = curCoTile;
+                    bestQhTile = curQhTile;
+                    bestCoBlocks = curCoBlks;
+                    bestQhBlocks = curQhBlks;
+                    bestC1L1 = curC1L1;
+                    bestK1L1 = curK1L1;
+                    bestMBase = curMBase;
+                    bestK1Base = curK1Base;
+                    bestIhLoadMax = curIhLoadMax;
+                    bestWsWPerBlkElems = curWsWPerBlkElems;
+                    bestWsYSlotElems = curWsYSlotElems;
+                    bestTotalTiles = curTotalTiles;
+                    bestUsedAic = curUsedAic;
+                    bestTileOrder = curOrder;
                 }
             }
-            if (curQhTile == prevQhTile) {
-                continue;
-            }
-            prevQhTile = curQhTile;
-
-            if (CeilAlign<int64_t>(curQhTile * qW, 16) > 65535) {
-                continue;
-            }
-            const int64_t curQhBlks = CeilDiv(qH, curQhTile);
-            const int64_t curIhRealMax = std::min<int64_t>(hIn, curQhTile + (kHEff - 1) * effDil);
-            const int64_t curIhLoadMax = std::min<int64_t>(wsHStride, curIhRealMax + extraZeroRows);
-            const int64_t maxC1ByL1 = L1A_BYTES / (curIhLoadMax * wIn * 32);
-            const int64_t curC1L1 = std::min<int64_t>(c1Total, std::min<int64_t>(maxC1ByL1, maxC1ByK));
-            if (curC1L1 < 1) {
-                continue;
-            }
-
-            const int64_t k1PerC1L1 = curC1L1 * kHEff * kWEff;
-            const int64_t curK1L1 = std::min<int64_t>(
-                k1PerC1L1, (maxK1L1 >= curK1Base) ? ((maxK1L1 / curK1Base) * curK1Base) : maxK1L1);
-            if (curK1L1 < 1) {
-                continue;
-            }
-
-            const int64_t curTotalTiles = n * curCoBlks * curQhBlks;
-            const int64_t curUsedAic = std::min<int64_t>(aicNum, curTotalTiles);
-            const int64_t curWsBiasBytes = (tiling->hasBias != 0) ? (curCoBlks * CeilAlign<int64_t>(nPad, 64) * 4) : 0;
-            const int64_t totalWsBytes =
-                (globalWsXElems + curCoBlks * curWsWPerBlkElems + curUsedAic * 2 * curWsYSlotElems) * elemBytes +
-                curWsBiasBytes;
-            if (totalWsBytes > MAX_TOTAL_WS_BYTES) {
-                continue;
-            }
-
-            // Order 0 (coBlk outer) maximizes L1B weight reuse across (n, qhBlk);
-            // Order 1 (n, qhBlk outer) maximizes L1A input reuse across coBlks.
-            const int32_t curOrder = (curWsWPerBlkElems >= curC1L1 * curIhLoadMax * wIn * c0 || curCoBlks <= 1) ? 0 : 1;
-            const int64_t waves = CeilDiv(curTotalTiles, aicNum);
-            const double mTotal = static_cast<double>(CeilAlign<int64_t>(curQhTile * qW, 16));
-            const double kTotal = static_cast<double>(c1Total * kHEff * kWEff * c0);
-            const double numMChunks = static_cast<double>(CeilDiv<int64_t>(curQhTile * qW, curMBase));
-            const double macWork = (mTotal * static_cast<double>(nPad) * kTotal) / (isFp16 ? 512.0 : 256.0);
-            const double l1XReloads = (curC1L1 < c1Total) ? numMChunks : 1.0;
-            const double l1WReloads = (curK1L1 < c1Total * kHEff * kWEff) ? numMChunks : 1.0;
-            const double l1XLoad = static_cast<double>(c1Total * curIhLoadMax * wIn * c0) * l1XReloads;
-            const double l1WLoad = static_cast<double>(c1Total * kHEff * kWEff * nPad * c0) * l1WReloads;
-            const double yEmitWork = static_cast<double>(curCoTile * s2) * static_cast<double>(curQhTile * qW);
-            const double loopOverhead = numMChunks * (256.0 + 32.0 * static_cast<double>(CeilDiv<int64_t>(c1Total * kHEff * kWEff, curK1Base)));
-            double pen = 1.0;
-            if (curC1L1 < c1Total) {
-                pen *= 1.25;
-            }
-            if (curK1L1 < k1PerC1L1) {
-                pen *= 1.15;
-            }
-            if (n1Co * 16 > curCoTile) {
-                pen *= 1.0 + 0.25 * static_cast<double>(n1Co * 16 - curCoTile) / static_cast<double>(n1Co * 16);
-            }
-            const double score = static_cast<double>(waves) * (macWork + (l1XLoad + l1WLoad) * 0.25 + yEmitWork * 0.5 + loopOverhead + 2048.0) * pen;
-
-            if (!found || score < bestScore) {
-                found = true;
-                bestScore = score;
-                bestCoTile = curCoTile;
-                bestQhTile = curQhTile;
-                bestCoBlocks = curCoBlks;
-                bestQhBlocks = curQhBlks;
-                bestC1L1 = curC1L1;
-                bestK1L1 = curK1L1;
-                bestMBase = curMBase;
-                bestK1Base = curK1Base;
-                bestIhLoadMax = curIhLoadMax;
-                bestWsWPerBlkElems = curWsWPerBlkElems;
-                bestWsYSlotElems = curWsYSlotElems;
-                bestTotalTiles = curTotalTiles;
-                bestUsedAic = curUsedAic;
-                bestTileOrder = curOrder;
-            }
         }
+    }
     }
 
     if (!found) {
@@ -466,20 +623,32 @@ static bool TrySetupDirectConvTiling(
     tiling->colBatchSlots = static_cast<int32_t>(bestK1L1);
     tiling->rowsPerCore = static_cast<int32_t>(bestIhLoadMax);
     tiling->extraRows = bestTileOrder;
+    // DirectConv y mode: 1 = x image in y, bands resident in L1; 2 = weights + bias packed behind the image in y;
+    // 3 = weights + bias packed over the image once it is in L1 (the field is otherwise used by the Tiny path)
+    tiling->tinyTasksPerPair = bestYMode;
+    // y modes 2 and 3: the co blocks [0, wSplit) keep their packed weights in y (the field is a Tiny path field)
+    tiling->tinyRowsPerTask = static_cast<int32_t>(bestWSplit);
     tiling->cacheW = static_cast<int32_t>(bestK1Base);
     tiling->cacheB = (tiling->hasBias != 0) ? 1 : 0;
     tiling->ohBatch = static_cast<int32_t>(wsHStride);
 
-    size_t sysWsBytes = static_cast<size_t>(ascendcPlatform.GetLibApiWorkSpaceSize());
     const int64_t bestNPadMax = CeilDiv<int64_t>(bestCoTile, 16) * s2 * 16;
-    const size_t wsBiasBytes = (tiling->hasBias != 0)
+    // declared: the weights of every co block and the bias in modes 0 and 1; only the co blocks beyond wSplit and
+    // then the bias in a split mode 3; only the slots when every co block is in y
+    const bool wSplitMode = (bestYMode >= 2 && bestWSplit < bestCoBlocks);
+    const size_t wsBiasBytes = (tiling->hasBias != 0 && (bestYMode < 2 || wSplitMode))
         ? (static_cast<size_t>(bestCoBlocks) * static_cast<size_t>(CeilAlign<int64_t>(bestNPadMax, 64)) * sizeof(float))
         : 0U;
+    const size_t xWsElems = (bestYMode != 0) ? 0U : static_cast<size_t>(globalWsXElems);
+    const size_t wWsElems = (bestYMode >= 2)
+        ? static_cast<size_t>(bestCoBlocks - bestWSplit) * static_cast<size_t>(bestWsWPerBlkElems)
+        : static_cast<size_t>(bestCoBlocks) * static_cast<size_t>(bestWsWPerBlkElems);
     const size_t totalWsBytes =
-        static_cast<size_t>(globalWsXElems + bestCoBlocks * bestWsWPerBlkElems + bestUsedAic * 2 * bestWsYSlotElems) *
+        static_cast<size_t>(xWsElems + wWsElems +
+                            static_cast<size_t>(bestUsedAic) * 2U * static_cast<size_t>(bestWsYSlotElems)) *
             static_cast<size_t>(elemBytes) +
         wsBiasBytes;
-    outWorkspaceSize = sysWsBytes + totalWsBytes;
+    outWorkspaceSize = std::max<size_t>(totalWsBytes, 64U);
     return true;
 }
 
@@ -553,10 +722,6 @@ static bool TrySetupCubeTiling(
     int64_t wsSlotElems = CeilAlign<int64_t>(mTile * nTileMax, 128);
     int64_t totalTiles = n;
     int64_t usedAicNum = 1;
-    // Up to this many multiply-adds the per-core start-up cost outweighs the work of a tile, so
-    // fewer, larger tiles on fewer cores win; see the score below.
-    constexpr int64_t SMALL_SHAPE_MACS = 64LL * 1024LL * 1024LL;
-    const bool smallShape = n * cIn * hIn * wIn * cOut * kH * kW <= SMALL_SHAPE_MACS;
 
     for (int32_t ci = 0; ci < numCoCands; ++ci) {
         const int64_t curCoTile = coCandTiles[ci];
@@ -573,6 +738,9 @@ static bool TrySetupCubeTiling(
             const int64_t curOhBlks = CeilDiv(hOut, curOhTile);
             const int64_t curIhMax = calcIhMax(curOhTile);
             const int64_t curNTileMax = curIhMax * wIn;
+            if (curMTile < CUBE_MIN_M) {
+                continue;
+            }
             const int64_t curWsSlotElems = CeilAlign<int64_t>(curMTile * curNTileMax, 128);
             const int64_t curTotalTiles = n * curCoBlks * curOhBlks;
             const int64_t curUsedAic = std::min<int64_t>(aicNum, curTotalTiles);
@@ -584,43 +752,14 @@ static bool TrySetupCubeTiling(
             }
 
             const int64_t waves = CeilDiv(curTotalTiles, aicNum);
-            double cubePen = 1.0;
-            if (curMTile < 16) {
-                cubePen *= 1.35;
-            } else if (curMTile < 32) {
-                cubePen *= 1.08;
-            }
-            if (curNTileMax < 32) {
-                cubePen *= 1.35;
-            } else if (curNTileMax < 64) {
-                cubePen *= 1.08;
-            }
-            if (smallShape && curNTileMax < 128) {
-                // Short col rows: the vector cores fetch them one at a time, so the cost follows
-                // the row count (measured: a split with 70-wide rows ran 50 percent over prediction).
-                cubePen *= 128.0 / static_cast<double>(curNTileMax);
-            }
-            if (((curCoTile * kH * kW * outElemBytes) % 32) != 0 && curCoBlks > 1) {
-                cubePen *= 1.08;
-            }
-            const int64_t estOhBatch = std::max<int64_t>(1, std::min<int64_t>(curOhTile, 16));
-            const double cubeWork = static_cast<double>(curMTile) * static_cast<double>(curNTileMax) *
-                (static_cast<double>(cIn) / 16.0 + 1.0) * cubePen;
-            const double aivWork = static_cast<double>(curCoTile) * static_cast<double>(curOhTile) *
-                static_cast<double>(wOut) * (static_cast<double>(kH * kW) / static_cast<double>(stride)) *
-                (1.0 + 3.0 / static_cast<double>(estOhBatch));
-            // Small shapes: time in us, fitted to a tile sweep on 910B4 (2026-11-25): a fixed part,
-            // a part per active AI core (at start-up the cores compete for the tiling buffer and the
-            // shared caches, so a shape whose work is small loses by spreading over all cores), and
-            // the per-core work of the waves a core runs. Larger shapes: waves of per-tile work. On
-            // the judge (2026-11-25) the shapes below the limit gained 6 to 21 percent with this
-            // score; a tile sweep on the cloud device alone does not predict the judge for larger
-            // shapes, so those keep the wave model.
-            const double score = smallShape
-                ? (12.9 + 0.98 * static_cast<double>(curUsedAic) +
-                    26.4e-6 * static_cast<double>(waves) * cubeWork +
-                    41.9e-6 * static_cast<double>(waves) * aivWork)
-                : static_cast<double>(waves) * (cubeWork + aivWork + 4096.0);
+            // Estimate in microseconds on 910B4 (tile matrix of 2026-12-21, four shapes, 130 tiles):
+            // every wave of tiles on the used cores costs a fixed latency whatever the tile, plus a
+            // part proportional to the col data a core's tiles fill (the vector side reads it back),
+            // plus what the judge charges for the declared workspace.
+            const double slotKb = static_cast<double>(curWsSlotElems) * 4.0 / 1024.0;
+            const double slotUsPerKb = (dtype == ge::DT_FLOAT16) ? CUBE_SLOT_US_PER_KB_FP16 : CUBE_SLOT_US_PER_KB_FP32;
+            const double score = static_cast<double>(waves) * (CUBE_WAVE_US + slotUsPerKb * slotKb) +
+                WS_US_PER_MB * static_cast<double>(curUsedAic * 2 * curWsSlotElems) * 4.0 / 1048576.0;
 
             if (!found || score < bestScore) {
                 found = true;
@@ -639,11 +778,16 @@ static bool TrySetupCubeTiling(
     }
 
     if (!found) {
-        coTile = 1;
+        // The narrowest tile that still gives the Matmul enough result rows; a shape whose
+        // output channels cannot fill them takes the vector path instead.
+        coTile = std::min<int64_t>(cOut, CeilDiv<int64_t>(CUBE_MIN_M, kH * kW));
+        if (coTile * kH * kW < CUBE_MIN_M) {
+            return false;
+        }
         ohTile = 1;
-        coBlocks = cOut;
+        coBlocks = CeilDiv(cOut, coTile);
         ohBlocks = hOut;
-        mTile = kH * kW;
+        mTile = coTile * kH * kW;
         nTileMax = calcIhMax(1) * wIn;
         wsSlotElems = CeilAlign<int64_t>(mTile * nTileMax, 128);
         totalTiles = n * coBlocks * ohBlocks;
@@ -736,11 +880,7 @@ static bool TrySetupCubeTiling(
     tiling->cacheB = (tiling->hasBias != 0) ? 1 : 0;
     tiling->ohBatch = static_cast<int32_t>(ohBatch);
     tiling->reserved0 = 0;
-    size_t sysWsBytes = static_cast<size_t>(ascendcPlatform.GetLibApiWorkSpaceSize());
-    if (sysWsBytes < 16U * 1024U * 1024U) {
-        sysWsBytes = 16U * 1024U * 1024U;
-    }
-    outWorkspaceSize = sysWsBytes + static_cast<size_t>(usedAicNum * 2 * wsSlotElems) * sizeof(float);
+    outWorkspaceSize = static_cast<size_t>(usedAicNum * 2 * wsSlotElems) * sizeof(float);
     return true;
 }
 
@@ -849,7 +989,9 @@ static bool TrySetupTinyTiling(
     // and the w and b transfers, and those loads queue behind each other across cores, so a pair
     // stays on one core unless its vector work alone outweighs that fixed cost.
     const int64_t maxRows = std::max<int64_t>(1, TINY_MAX_REPEATS / taps);
-    const int64_t wanted = std::min<int64_t>(CeilDiv(aivNum, pairs), qh);
+    // at most one task per core: a core with two tasks pays every tap twice, and fewer, longer Axpys on one
+    // core are cheaper than twice as many short ones
+    const int64_t wanted = std::max<int64_t>(1, std::min<int64_t>(aivNum / pairs, qh));
     int64_t tasksPerPair = CeilDiv(qh, maxRows);
     if (tasksPerPair > wanted) {
         tasksPerPair = wanted;
@@ -890,9 +1032,48 @@ static bool TrySetupTinyTiling(
     if (fixedBytes + banks * bankBytes > safeUb) {
         return false;
     }
+    // Row 0 of the gather tables and of the output-phase tables goes into the tiling data, so that no
+    // core seeds them entry by entry: the load rows first, the phase rows behind them. The op registry
+    // sizes the tiling buffer with 2048 bytes, and the kernel copies the rows as 32-byte blocks.
+    constexpr int64_t tinyRowsCap = 256;
+    static_assert(sizeof(ConvTranspose2DTilingData) <= 2048, "tiling data larger than the registered buffer");
+    static_assert(offsetof(ConvTranspose2DTilingData, tinyRows) % 32 == 0, "tinyRows must start on a block");
+    int64_t loadRowElems = 0;
+    int64_t phaseRowElems = 0;
+    if (shiftCount * lr <= tinyRowsCap / 2 &&
+        shiftCount * lr + ((stride > 1) ? stride * outRow : 0) <= tinyRowsCap) {
+        loadRowElems = shiftCount * lr;
+        const int32_t zeroOff = static_cast<int32_t>(xElems * 4);
+        int64_t sh = -1;
+        int64_t prevRowG = 0;
+        for (int64_t kw = 0; kw < kW; ++kw) {
+            const int64_t g = FloorDivInt64(kw * dilation - padding, stride);
+            if (sh < 0 || g != prevRowG) {
+                ++sh;
+                prevRowG = g;
+            }
+            for (int64_t j = 0; j < lr; ++j) {
+                const int64_t iw = j - g;
+                const bool inRange = (iw >= 0) && (iw < wIn) && (j < qw);
+                tiling->tinyRows[sh * lr + j] = inRange ? static_cast<int32_t>(iw * 4) : zeroOff;
+            }
+        }
+        if (stride > 1) {
+            phaseRowElems = stride * outRow;
+            for (int64_t r = 0; r < stride; ++r) {
+                for (int64_t ow = 0; ow < outRow; ++ow) {
+                    tiling->tinyRows[loadRowElems + r * outRow + ow] = (ow < wOut)
+                        ? static_cast<int32_t>(((r * stride + ow % stride) * rowsPerTask * lr + ow / stride) * 4)
+                        : 0;
+                }
+            }
+        }
+    }
+
     if (!PackTinyArgs(tiling, tasksPerPair, rowsPerTask, banks, usedCores)) {
         return false;
     }
+    tiling->tinyPack[3] |= (loadRowElems << 24) | (phaseRowElems << 32);
 
     tiling->wsSlotElems = 0;
     tiling->totalTiles = 0;

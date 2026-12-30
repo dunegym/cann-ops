@@ -1,42 +1,47 @@
 {
   "version": 1,
-  "problem_id": "6acef213e769892927149a50",
+  "problem_id": "6b1c0d6c85ad43bbe0b7871b",
   "code_template": "gitcode_template_noopapi",
   "files": [
     {
       "path": "build.sh",
       "editable": false,
-      "sha256": "804491956051ba1e0f2f0dc295b76ac39b47f3a9946a82e42a39b63c89c87524"
+      "sha256": "ea1e12dae1746634bf29cfc013122817220468152a25456dc947c398989aff13"
     },
     {
       "path": "CMakeLists.txt",
       "editable": false,
-      "sha256": "b3c41ad2db0a8735a67c7c9f95fb0aab5f400e981ddfe42d1dcd6bc17adae4f4"
+      "sha256": "e1ad15be5519788917c4b67eb55f48ecf89b619547a7a33980416d3b1e1367ba"
     },
     {
       "path": "examples/CMakeLists.txt",
       "editable": false,
-      "sha256": "e8bc2f7240a440a389dffabea56912218b38d98a15e47174b7cd2b32d9274fcf"
+      "sha256": "0037503ee300cb4c2e4f92586358ed372474bdd3058efc3878a61c052ccfe3a9"
     },
     {
       "path": "examples/run.sh",
       "editable": false,
-      "sha256": "049be30836123fb8f63e61ef31793be0fc2f19ca0ac1a5939570bc2d678b3213"
+      "sha256": "d90791609ceb9b3f1eb4f115a378b52e7b01222e22a9c2bac546918adc51ee80"
+    },
+    {
+      "path": "examples/sample_support.h",
+      "editable": false,
+      "sha256": "3af9ffac518aac44ec947fbc9fbbe947d68a6c53a080f28b7f926037fbb8e31e"
     },
     {
       "path": "examples/test_aclnn_conv_transpose2_d.cpp",
       "editable": false,
-      "sha256": "ba7058b18c47e0985072fd2054062a36651c20cac09b68f19795711ac1b6c8d7"
+      "sha256": "80590ea5c021e25c839f8761b55cc9d5daa957ec5056be0755ec724cfd209517"
     },
     {
       "path": "op_host/CMakeLists.txt",
       "editable": false,
-      "sha256": "ea0a63ec374339cbef38570b5666cc5b6ab592ea9ba5560ceb80f19dc8e86a53"
+      "sha256": "1de444d1f669aabeb63b73b636b64a1532d74d7e056956150ba1465073aed96b"
     },
     {
       "path": "op_host/conv_transpose2_d_def.cpp",
       "editable": true,
-      "sha256": "737ed51d0a8ab72e19df1b19fee49b7b2277e6a5448c2e0941320f3d3514ba9d"
+      "sha256": "55961c829e69964a9df7aac4c84a314681467d3cdfd46a9699a26dfbb25dd768"
     },
     {
       "path": "op_host/conv_transpose2_d_infershape.cpp",
@@ -74,59 +79,79 @@
       "sha256": "ae5d49641f820c80b96153ede04f625ba29b5bae3c173cc723c97289bee58982"
     },
     {
+      "path": "README.md",
+      "editable": false,
+      "sha256": "7f9bf3a841a3988ffb551f5ad168d00abc24e8f043be996c856d06c9d508e1a4"
+    },
+    {
+      "path": "samples/case.json",
+      "editable": false,
+      "sha256": "f72dad35afe69393529c6824c03a98ffd62fcbe0d25b4d801a7c3c4b6c6b641b"
+    },
+    {
+      "path": "samples/reference.py",
+      "editable": false,
+      "sha256": "647dcf2ae76c51fd03dea9dfc1fa3ed18ee5304d827d0c97c6c611041327ab5e"
+    },
+    {
+      "path": "samples/sample.py",
+      "editable": false,
+      "sha256": "ba23a580530b727b8076a8d5c90b61a35c2b460a26d81b4d9af673e226bd6f6c"
+    },
+    {
       "path": "tests/ut/cmake/BuildGoogleTest.cmake",
       "editable": false,
-      "sha256": "eb7540a97ce57197cec5c1fcf6c90686beb8a2cf8411682539bc9d6c2dbe46b0"
+      "sha256": "51270daff5b349ce5f21f73e18d0b561f179541864158cafdef440ac7f81de93"
     },
     {
       "path": "tests/ut/CMakeLists.txt",
       "editable": false,
-      "sha256": "09dcd05fc0827f3ba122657ccc12a289d8c32a974bada267252779600971a2f0"
+      "sha256": "e6375fdb280f91d95a71c2a7cc96edfd369fdc698ac33f5f10585bbd56996f6a"
     },
     {
       "path": "tests/ut/common/any_value.h",
       "editable": false,
-      "sha256": "fd37a6a75fc49ffb6dde10267e95674d3c0d3d720eb6d8a24c15419d17af3482"
+      "sha256": "94c3bc4b66b984c67565fa140a780154fc2423ee37164397590fc08dc57d07ca"
     },
     {
       "path": "tests/ut/common/infershape_case_executor.cpp",
       "editable": false,
-      "sha256": "172366324b825f2d08ea6a7cc4a91cefdd0c9444d8f709ce1edf98d5cd858af9"
+      "sha256": "daa97c41fc64e205aa845f9cf248401d945424bc10da5893c286a87cb1a2866f"
     },
     {
       "path": "tests/ut/common/infershape_case_executor.h",
       "editable": false,
-      "sha256": "6f82b554d0af69714ec41f94c13c80838ce119bde11424fbe7c041d34289017e"
+      "sha256": "94b126cff506fe0340a887c135685b7ac2e3779cf20b1fcdf496e50924474423"
     },
     {
       "path": "tests/ut/common/infershape_context_faker.cpp",
       "editable": false,
-      "sha256": "fa2ee2cdc652adeb9e38cf15b661ffdade693237080c17739c851d309c2495f3"
+      "sha256": "98e57a09b514b9473c712e3df49b74278519b4b433c0c70ef8fc07f09390bd94"
     },
     {
       "path": "tests/ut/common/infershape_context_faker.h",
       "editable": false,
-      "sha256": "bfed57bf7f11ba0aaf4fe1b456043d6469f8b73d2548f2573ba5edb74cd4d79c"
+      "sha256": "9acca6cc6c3078fc4734a6d5ca12a65c2db1af5664b0371793f89cd2bb0b4415"
     },
     {
       "path": "tests/ut/common/tiling_case_executor.cpp",
       "editable": false,
-      "sha256": "c648e9a5b04606bdb041c0a5aa7a7583aea285dfc0f48e1b1e78acbaf366ea78"
+      "sha256": "c3e1fbc6c8bbd9ac4e1e4816e114a93ebf4bf226c13d051971cb4b1f86494516"
     },
     {
       "path": "tests/ut/common/tiling_case_executor.h",
       "editable": false,
-      "sha256": "a061a5d1f271d1069b4b7257e0a9bc1efa6d34cd387cddbc6801a1a08f5d0bf7"
+      "sha256": "3046db4183f72778f3a4162617fde703d613dc9d7b5fbcbadf9cb45357ee4e5c"
     },
     {
       "path": "tests/ut/common/tiling_context_faker.cpp",
       "editable": false,
-      "sha256": "8c26f88355f12f46255a2f69d0da355844d5cc9387b75f5daefabd94f46bb4a2"
+      "sha256": "62f60bb4fc01448dbe88383c0e383a9446c95b3ca3662cb1b41a16e4c4a5d192"
     },
     {
       "path": "tests/ut/common/tiling_context_faker.h",
       "editable": false,
-      "sha256": "506633595884cd2e3af30496a462164ae1021228c9dfe839a3aad4df4e88e630"
+      "sha256": "32fdc0c5bf68133fb37482413ae24dd3c0bda2cf314e9607fc6d8e174fc36ef3"
     },
     {
       "path": "tests/ut/op_host/CMakeLists.txt",
@@ -146,17 +171,12 @@
     {
       "path": "tests/ut/op_kernel/CMakeLists.txt",
       "editable": false,
-      "sha256": "d8443fc4312318ad51a290a7b2e201d3dfc5d74c6727d036c69121ad066dcd1c"
+      "sha256": "f49416eb2f0febf366036306a4bc6fd43d67350cce2da433a2c8190355850d5b"
     },
     {
-      "path": "tests/ut/op_kernel/conv_transpose2_d_data/compare_data.py",
+      "path": "tests/ut/op_kernel/conv_transpose2_d_data/README.md",
       "editable": false,
-      "sha256": "451d7663b72ea2f08550712dff28827bbc0414a58705afdf590e81f94fd713a9"
-    },
-    {
-      "path": "tests/ut/op_kernel/conv_transpose2_d_data/gen_data.py",
-      "editable": false,
-      "sha256": "394eac3b31c7e22ba9063944d626065ef474d77b37e6373f0f592cbc95068da9"
+      "sha256": "ffd9bb0b039727b52ed5ea3df627fb669ccd53b6752297d93bc8de786f76a934"
     },
     {
       "path": "tests/ut/op_kernel/conv_transpose2_d_tiling.h",
@@ -166,12 +186,12 @@
     {
       "path": "tests/ut/op_kernel/test_conv_transpose2_d.cpp",
       "editable": false,
-      "sha256": "dd49c0e6dae21c4d2e522a313d6d88ceac622a5da196d9dc0ab3f62b6fed700c"
+      "sha256": "21f79f24f343c9bd45aec373078dd1ca1209c91df34366cb6a9911fa43b46dfb"
     },
     {
       "path": "tests/ut/run.sh",
       "editable": false,
-      "sha256": "0392d40a02bf739d9d62bebb810075645c483f0d614d0bf73ec7cb3e362e6c9b"
+      "sha256": "b5c95153371dd4b552ca20073eb6e9fd410aba991d29681103398d9ef35b966b"
     }
   ]
 }

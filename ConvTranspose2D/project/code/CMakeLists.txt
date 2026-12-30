@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.16.0)
 project(conv_transpose2_d_op_prj)
 find_package(ASC REQUIRED)
+if(NOT DEFINED CANNJUDGE_COMPILE_JOBS)
+    set(CANNJUDGE_COMPILE_JOBS 4)
+endif()
+set(CANN_HOST_ARCH "${CMAKE_SYSTEM_PROCESSOR}-linux")
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -26,4 +30,4 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/op_kernel")
     add_subdirectory(op_kernel)
 endif()
 
-message(WARNING "cmake 'make' does NOT build kernel binary by default. Use: bash build.sh --soc=<soc>")
+

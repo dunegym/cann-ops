@@ -48,5 +48,12 @@ struct ConvTranspose2DTilingData {
     // four loads (layout in op_host/conv_transpose2_d_tiling.cpp, PackTinyArgs).
     int64_t tinyPack[4] = {0, 0, 0, 0};
     AscendC::tiling::TCubeTiling cubeTiling{};
+    // Padding to a 32-byte boundary: the kernel copies tinyRows in with one block transfer.
+    int32_t tinyPad[2] = {0, 0};
+    // Tiny path (TilingKey 6/7), filled by the host when they fit: row 0 of the gather table of every
+    // column shift ([shift][column], shiftCount * lr entries), then row 0 of the output-phase offset
+    // table of every phase ([phase][column], stride * outRow entries). Their lengths ride in tinyPack[3]
+    // (bits 24..31 and 32..40); a length of 0 leaves the table to the kernel.
+    int32_t tinyRows[256] = {};
 };
 #endif

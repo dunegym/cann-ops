@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -159,7 +160,9 @@ static int RunOneCase(const CaseSpec& cs, aclrtStream stream)
     CHECK_ACL(aclrtMemcpy(yRun2.data(), yBytes, yDev, yBytes, ACL_MEMCPY_DEVICE_TO_HOST));
 
     const bool deterministic = (std::memcmp(yRun1.data(), yRun2.data(), yBytes) == 0);
-    if (!WriteBinary(cs.yPath, yRun1)) {
+    // CT2D_SAVE_LAST=1 stores the output of the last timed launch instead (trace runs read it).
+    const char* saveLast = getenv("CT2D_SAVE_LAST");
+    if (saveLast == nullptr && !WriteBinary(cs.yPath, yRun1)) {
         std::cerr << "Failed to write output: " << cs.yPath << std::endl;
         return 1;
     }
@@ -196,6 +199,14 @@ static int RunOneCase(const CaseSpec& cs, aclrtStream stream)
         double us = static_cast<double>(ms) * 1000.0;
         totalUs += us;
         minUs = std::min(minUs, us);
+    }
+    if (saveLast != nullptr) {
+        std::vector<uint8_t> yLast(yBytes);
+        CHECK_ACL(aclrtMemcpy(yLast.data(), yBytes, yDev, yBytes, ACL_MEMCPY_DEVICE_TO_HOST));
+        if (!WriteBinary(cs.yPath, yLast)) {
+            std::cerr << "Failed to write output: " << cs.yPath << std::endl;
+            return 1;
+        }
     }
 
     std::cout << "CASE " << cs.name

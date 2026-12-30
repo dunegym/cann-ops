@@ -1,0 +1,104 @@
+{
+  "source_case": "npu_cases[0]",
+  "function": "impl",
+  "attributes": {
+    "stride": 1,
+    "padding": 0,
+    "output_padding": 0,
+    "dilation": 1
+  },
+  "inputs": [
+    {
+      "name": "x",
+      "kind": "required",
+      "tensors": [
+        {
+          "file": "x.bin",
+          "dtype": "float32",
+          "shape": [
+            1,
+            4,
+            8,
+            8
+          ],
+          "bytes": 1024,
+          "elements": 256,
+          "range": [
+            -10.0,
+            10.0
+          ],
+          "value": null,
+          "url": null
+        }
+      ]
+    },
+    {
+      "name": "w",
+      "kind": "required",
+      "tensors": [
+        {
+          "file": "w.bin",
+          "dtype": "float32",
+          "shape": [
+            4,
+            4,
+            3,
+            3
+          ],
+          "bytes": 576,
+          "elements": 144,
+          "range": [
+            -1.0,
+            1.0
+          ],
+          "value": null,
+          "url": null
+        }
+      ]
+    },
+    {
+      "name": "b",
+      "kind": "optional",
+      "tensors": [
+        {
+          "file": "b.bin",
+          "dtype": "float32",
+          "shape": [
+            4
+          ],
+          "bytes": 16,
+          "elements": 4,
+          "range": [
+            -1.0,
+            1.0
+          ],
+          "value": null,
+          "url": null
+        }
+      ]
+    }
+  ],
+  "outputs": [
+    {
+      "name": "y",
+      "kind": "required",
+      "tensors": [
+        {
+          "file": "y.bin",
+          "dtype": "float32",
+          "shape": [
+            1,
+            4,
+            10,
+            10
+          ],
+          "bytes": 1600,
+          "elements": 400,
+          "rtol": 0.0001,
+          "atol": 0.0001,
+          "tol": 0.0001
+        }
+      ]
+    }
+  ]
+}

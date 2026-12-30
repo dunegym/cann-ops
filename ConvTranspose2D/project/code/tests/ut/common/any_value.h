@@ -9,9 +9,8 @@
 namespace Ops {
 namespace Math {
 class AnyValue {
-public:
-    enum ValueType
-    {
+  public:
+    enum ValueType {
         VT_STRING = 1,
         VT_FLOAT = 2,
         VT_BOOL = 3,
@@ -24,78 +23,67 @@ public:
         VT_LIST_INT = static_cast<int32_t>(VT_LIST_BASE) + static_cast<int32_t>(VT_INT),
     };
 
-    AnyValue(ValueType type, const std::shared_ptr<void>& valuePtr) : type_(type), valuePtr_(valuePtr)
-    {}
+    AnyValue(ValueType type, const std::shared_ptr<void>& valuePtr)
+        : type_(type), valuePtr_(valuePtr) {
+    }
     ~AnyValue() = default;
-    AnyValue(const AnyValue& anyValue) : type_(anyValue.type_), valuePtr_(anyValue.valuePtr_)
-    {}
+    AnyValue(const AnyValue& anyValue) : type_(anyValue.type_), valuePtr_(anyValue.valuePtr_) {
+    }
 
-    template<typename T>
-    static inline AnyValue CreateFrom(const T& value);
+    template <typename T> static inline AnyValue CreateFrom(const T& value);
 
     ValueType type_;
     std::shared_ptr<void> valuePtr_;
 };
 
-template <>
-inline AnyValue AnyValue::CreateFrom<std::string>(const std::string& value)
-{
+template <> inline AnyValue AnyValue::CreateFrom<std::string>(const std::string& value) {
     auto valuePtr = new std::string;
     *valuePtr = value;
     return AnyValue(VT_STRING, std::shared_ptr<void>(valuePtr));
 }
 
-template <>
-inline AnyValue AnyValue::CreateFrom<float>(const float& value)
-{
+template <> inline AnyValue AnyValue::CreateFrom<float>(const float& value) {
     auto valuePtr = new float;
     *valuePtr = value;
     return AnyValue(VT_FLOAT, std::shared_ptr<void>(valuePtr));
 }
 
-template <>
-inline AnyValue AnyValue::CreateFrom<bool>(const bool& value)
-{
+template <> inline AnyValue AnyValue::CreateFrom<bool>(const bool& value) {
     auto valuePtr = new bool;
     *valuePtr = value;
     return AnyValue(VT_BOOL, std::shared_ptr<void>(valuePtr));
 }
 
-template <>
-inline AnyValue AnyValue::CreateFrom<int64_t>(const int64_t& value)
-{
+template <> inline AnyValue AnyValue::CreateFrom<int64_t>(const int64_t& value) {
     auto valuePtr = new int64_t;
     *valuePtr = value;
     return AnyValue(VT_INT, std::shared_ptr<void>(valuePtr));
 }
 
 template <>
-inline AnyValue AnyValue::CreateFrom<std::vector<float>>(const std::vector<float>& value)
-{
+inline AnyValue AnyValue::CreateFrom<std::vector<float>>(const std::vector<float>& value) {
     auto valuePtr = new std::vector<float>;
     *valuePtr = value;
     return AnyValue(VT_LIST_FLOAT, std::shared_ptr<void>(valuePtr));
 }
 
 template <>
-inline AnyValue AnyValue::CreateFrom<std::vector<bool>>(const std::vector<bool>& value)
-{
+inline AnyValue AnyValue::CreateFrom<std::vector<bool>>(const std::vector<bool>& value) {
     auto valuePtr = new std::vector<bool>;
     *valuePtr = value;
     return AnyValue(VT_LIST_BOOL, std::shared_ptr<void>(valuePtr));
 }
 
 template <>
-inline AnyValue AnyValue::CreateFrom<std::vector<int64_t>>(const std::vector<int64_t>& value)
-{
+inline AnyValue AnyValue::CreateFrom<std::vector<int64_t>>(const std::vector<int64_t>& value) {
     auto valuePtr = new std::vector<int64_t>;
     *valuePtr = value;
     return AnyValue(VT_LIST_INT, std::shared_ptr<void>(valuePtr));
 }
 
 template <>
-inline AnyValue AnyValue::CreateFrom<std::vector<std::vector<int64_t>>>(const std::vector<std::vector<int64_t>>& value)
-{
+inline AnyValue AnyValue::CreateFrom<std::vector<std::vector<int64_t>>>(
+    const std::vector<std::vector<int64_t>>& value) {
     auto valuePtr = new std::vector<std::vector<int64_t>>;
     *valuePtr = value;
     return AnyValue(VT_LIST_LIST_INT, std::shared_ptr<void>(valuePtr));

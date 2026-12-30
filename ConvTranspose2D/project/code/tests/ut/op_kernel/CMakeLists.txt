@@ -36,18 +36,18 @@ set(UT_INCLUDE_DIRS
     ${CANN_HOME}/compiler/ascendc/include/ascendc/host_api/tiling
     ${CANN_HOME}/compiler/ascendc/include/ascendc/host_api
     ${CANN_HOME}/compiler/ascendc/include/ascendc
-    ${CANN_HOME}/aarch64-linux/include
-    ${CANN_HOME}/aarch64-linux/asc/include/basic_api
-    ${CANN_HOME}/aarch64-linux/asc/include
-    ${CANN_HOME}/aarch64-linux/asc/include/interface
-    ${CANN_HOME}/aarch64-linux/asc/impl/basic_api
-    ${CANN_HOME}/aarch64-linux/asc
+    ${CANN_HOME}/${CMAKE_SYSTEM_PROCESSOR}-linux/include
+    ${CANN_HOME}/${CMAKE_SYSTEM_PROCESSOR}-linux/asc/include/basic_api
+    ${CANN_HOME}/${CMAKE_SYSTEM_PROCESSOR}-linux/asc/include
+    ${CANN_HOME}/${CMAKE_SYSTEM_PROCESSOR}-linux/asc/include/interface
+    ${CANN_HOME}/${CMAKE_SYSTEM_PROCESSOR}-linux/asc/impl/basic_api
+    ${CANN_HOME}/${CMAKE_SYSTEM_PROCESSOR}-linux/asc
     ${CANN_HOME}/compiler/tikcpp/tikcfw
     ${CANN_HOME}/compiler/tikcpp/tikcfw/impl
     ${CANN_HOME}/compiler/tikcpp/tikcfw/interface
-    ${CANN_HOME}/aarch64-linux/include/graph
-    ${CANN_HOME}/aarch64-linux/ascendc/include/highlevel_api
-    ${CANN_HOME}/aarch64-linux/asc/impl/basic_api/utils
+    ${CANN_HOME}/${CMAKE_SYSTEM_PROCESSOR}-linux/include/graph
+    ${CANN_HOME}/${CMAKE_SYSTEM_PROCESSOR}-linux/ascendc/include/highlevel_api
+    ${CANN_HOME}/${CMAKE_SYSTEM_PROCESSOR}-linux/asc/impl/basic_api/utils
 )
 
 add_executable(${UT_EXE}
@@ -88,7 +88,7 @@ target_link_libraries(${UT_EXE} PRIVATE
 )
 
 set_target_properties(${UT_EXE} PROPERTIES
-    INSTALL_RPATH "$ORIGIN;${CANN_HOME}/lib64;${CANN_HOME}/tools/tikicpulib/lib;${CANN_HOME}/tools/tikicpulib/lib/Ascend910B1;${CANN_HOME}/aarch64-linux/simulator/Ascend910B1/lib"
+    INSTALL_RPATH "$ORIGIN;${CANN_HOME}/lib64;${CANN_HOME}/tools/tikicpulib/lib;${CANN_HOME}/tools/tikicpulib/lib/Ascend910B1;${CANN_HOME}/${CMAKE_SYSTEM_PROCESSOR}-linux/simulator/Ascend910B1/lib"
     BUILD_WITH_INSTALL_RPATH TRUE
 )
 

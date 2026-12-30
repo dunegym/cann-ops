@@ -1,11 +1,19 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
+#!/usr/bin/python3
+# -*- coding:utf-8 -*-
+"""
+ConvTranspose2D算子golden实现
+以 torch 组合实现转置卷积（插零上采样 + 滑窗加权求和 + 偏置）的结果为 golden
 
-import os
-import glob
+接口顺序与 JSON 的 input_desc + attr_desc 完全一致：
+    impl(x, w, b=None, stride=1, padding=0, output_padding=0, dilation=1)
+
+本题约定：
+    - groups = 1，输入输出均为 4 维 (N, C, H, W) 的连续 ND 张量；
+    - x/w 支持 float16/float32 且一致；b 固定 float32，未提供时视为不加偏置；
+    - 输出尺寸由 3.2 节公式（stride/padding/output_padding/dilation）联合决定；
+    - 全部中间计算在 FLOAT32 中完成后 cast 回输入 dtype。
+"""
 import numpy as np
-from ml_dtypes import bfloat16
-
 import torch
 import torch.nn.functional as F
 
@@ -62,53 +70,24 @@ def impl(x, w, b=None, stride=1, padding=0, output_padding=0, dilation=1):
 
 
 if __name__ == "__main__":
-    # 清理bin文件
-    for f in glob.glob("*.bin"):
-        os.remove(f)
-    
-    # 从 JSON 第一个 case 获取参数
-    d_type = "float32"
-    d_type_dict = {
-        "float32": np.float32,
-        "float16": np.float16,
-        "bfloat16": bfloat16,
-        "float64": np.float64,
-        "int8": np.int8,
-        "int16": np.int16,
-        "int32": np.int32,
-        "int64": np.int64,
-        "uint8": np.uint8,
-        "uint16": np.uint16,
-        "uint32": np.uint32,
-        "uint64": np.uint64,
-        "bool": np.bool_,
-        "fp8_e4m3fn": np.uint8,
-        "fp8_e5m2": np.uint8,
-    }
-    np_type = d_type_dict[d_type]
-    
-    # 生成输入数据
-    input_x = np.ones((1, 4, 8, 8)).astype(d_type_dict["float32"])
-    input_w = np.ones((4, 4, 3, 3)).astype(d_type_dict["float32"])
-    input_b = np.ones((4)).astype(d_type_dict["float32"])
-    attr_stride = 1
-    attr_padding = 0
-    attr_output_padding = 0
-    attr_dilation = 1
-    
-    # 计算 golden 数据
-    golden = impl(input_x, input_w, input_b, attr_stride, attr_padding, attr_output_padding, attr_dilation)
-    
-    # 保存数据到文件
-    input_x.astype(d_type_dict["float32"]).tofile(f"{d_type}_input_conv_transpose2_d_x.bin")
-    input_w.astype(d_type_dict["float32"]).tofile(f"{d_type}_input_conv_transpose2_d_w.bin")
-    input_b.astype(d_type_dict["float32"]).tofile(f"{d_type}_input_conv_transpose2_d_b.bin")
-    if golden is not None:
-        if isinstance(golden, (list, tuple)):
-            with open("float32_golden_conv_transpose2_d.bin", "wb") as _f:
-                for _g in golden:
-                    _g.astype(d_type_dict["float32"]).tofile(_f)
-        else:
-            golden.astype(d_type_dict["float32"]).tofile("float32_golden_conv_transpose2_d.bin")
-    
-    print(f"生成完成: dtype={d_type}")
+    # 仅 1 个快速自检 case（小规模、不在 JSON 的 15 个用例中）：2×2 单位核手算核对
+    x = np.array([[[[1.0, 2.0],
+                    [3.0, 4.0]]]], dtype=np.float32)          # (1, 1, 2, 2)
+    w = np.array([[[[1.0, 0.0],
+                    [0.0, 1.0]]]], dtype=np.float32)          # (1, 1, 2, 2)
+    b = np.array([10.0], dtype=np.float32)                    # (1,)
+
+    y = impl(x, w, b, stride=1, padding=0, output_padding=0, dilation=1)
+    expected = np.array([[[[11.0, 12.0, 10.0],
+                           [13.0, 15.0, 12.0],
+                           [10.0, 13.0, 14.0]]]], dtype=np.float32)
+    assert y.shape == (1, 1, 3, 3) and y.dtype == np.float32
+    np.testing.assert_allclose(y, expected, rtol=0, atol=1e-6)
+
+    # torch 输入路径与 numpy 路径结果一致
+    y_t = impl(torch.from_numpy(x), torch.from_numpy(w), torch.from_numpy(b), 1, 0, 0, 1)
+    assert isinstance(y_t, torch.Tensor) and torch.allclose(y_t, torch.from_numpy(y))
+
+    print(f"Self-check case: x=(1,1,2,2), w=(1,1,2,2), stride=1, bias=Y, "
+          f"y={tuple(y.shape)}/{y.dtype}")
+    print("All tests passed!")
