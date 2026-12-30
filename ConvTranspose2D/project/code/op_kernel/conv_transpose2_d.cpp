@@ -36,6 +36,7 @@ __global__ __aicore__ void conv_transpose2_d(GM_ADDR x, GM_ADDR w, GM_ADDR b, GM
         // struct copy below and pull only their own fields out of the tiling buffer.
         NsConvTranspose2D::TinyArgs args;
         NsConvTranspose2D::LoadTinyArgs(tiling, args);
+        args.rowAddr = tiling + offsetof(ConvTranspose2DTilingData, tinyRows);
         if constexpr (schMode == static_cast<uint32_t>(ConvTranspose2DTilingKey::TILING_KEY_CONVTRANSPOSE2D_MODE_6)) {
             NsConvTranspose2D::ConvTranspose2DTiny<half> op;
             op.Init(x, w, b, y, args);

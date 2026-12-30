@@ -22,6 +22,12 @@ namespace NsConvTranspose2D {
 using namespace AscendC;
 
 constexpr int32_t BUFFER_NUM = 2;
+// Bytes the runtime keeps in front of the workspace argument it hands to the kernel.
+constexpr uint64_t SYS_WS_BYTES = 16ULL * 1024ULL * 1024ULL;
+// The area in front of the workspace argument is cleared while the launch starts: nothing may be stored
+// there before this many cycles (20 ns each) have passed since the core entered Process (device,
+// 2026-12-22: a pattern stored at once kept holes in 17 of 18 launches, after a 10 us wait in none).
+constexpr int64_t WS_READY_CYCLES = 750;
 constexpr uint8_t CROSS_MODE_BLOCK = 0x2;
 
 __aicore__ inline int64_t FloorDiv(int64_t a, int64_t b)
@@ -1183,7 +1189,7 @@ __aicore__ inline void ConvTranspose2DCube<T>::Init(
         bGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(b), static_cast<uint64_t>(cOut_));
     }
     yGm_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(y), static_cast<uint64_t>(n_ * yBatchStride_));
-    GM_ADDR userWorkspace = GetUserWorkspace(workspace);
+    GM_ADDR userWorkspace = workspace - SYS_WS_BYTES;
     wsGm_.SetGlobalBuffer(
         reinterpret_cast<__gm__ float*>(userWorkspace),
         static_cast<uint64_t>(usedCoreNum_) * 2ULL * static_cast<uint64_t>(wsSlotElems_));
@@ -2131,6 +2137,8 @@ public:
     __aicore__ inline void Process();
 
 private:
+    __aicore__ inline void WaitWsReady();
+
     static constexpr int64_t C0 = (sizeof(T) == 2) ? 16 : 8;
     static constexpr int64_t FRAC_ELEMS = 16 * C0;
     static constexpr int64_t ALIGN_ELEMS = (sizeof(T) == 2) ? 16 : 8;
@@ -2143,6 +2151,21 @@ private:
     static constexpr uint16_t FLAG_Y_READY_1 = 3;
     static constexpr uint16_t FLAG_Y_DONE_0 = 4;
     static constexpr uint16_t FLAG_Y_DONE_1 = 5;
+    // y mode: the AIC's L1 fill is complete / the AIVs' global barrier over all L1 fills / every fill is complete
+    static constexpr uint16_t FLAG_L1_DONE = 6;
+    static constexpr uint16_t FLAG_L1_SYNC = 7;
+    static constexpr uint16_t FLAG_L1_GO = 8;
+    // y mode 3: the AIVs' weight pack is complete / every AIC holds its weights / every AIV may emit
+    static constexpr uint16_t FLAG_W_SYNC = 9;
+    static constexpr uint16_t FLAG_W_READY = 10;
+    static constexpr uint16_t FLAG_WL_DONE = 11;
+    static constexpr uint16_t FLAG_WL_SYNC = 12;
+    static constexpr uint16_t FLAG_WL_GO = 13;
+    static constexpr int64_t SPIN_E1 = 0;
+    static constexpr int64_t SPIN_E2 = 0;
+    static constexpr int64_t WS_READY_AIC_CYCLES = 0;
+    // y mode 1: the AIC has entered its body, so the launch-time clear of the workspace front is over
+    static constexpr uint16_t FLAG_AIC_UP = 14;
 
     __aicore__ inline void DecodeTile(
         int64_t tileIdx, int64_t& nIdx, int64_t& coBlk, int64_t& coStart, int64_t& coCnt,
@@ -2159,6 +2182,9 @@ private:
     __aicore__ inline void LoadL1AChunk(
         LocalTensor<T>& aBuf, int64_t nIdx, int64_t ihStart, int64_t ihLoadCnt,
         int64_t c1Start, int64_t c1Cur, int64_t wsSliceElems);
+    __aicore__ inline void LoadL1YBand(const LocalTensor<T>& dst, int64_t nIdx, int64_t ihStart, int64_t ihLoadCnt);
+    __aicore__ inline int32_t WbIndexOf(int64_t coBlk) const;
+    __aicore__ inline void LoadL1WeightsAll(LocalTensor<T>& l1bBase, LocalTensor<float>* c1BiasAll);
     __aicore__ inline void EmitWsY(
         int64_t nIdx, int64_t coStart, int64_t coCnt, int64_t qhStart,
         int64_t mStart, int64_t mAct, const GlobalTensor<T>& wsYSlotGm);
@@ -2169,7 +2195,7 @@ private:
     TQue<QuePosition::A2, BUFFER_NUM> qA2_;
     TQue<QuePosition::B2, BUFFER_NUM> qB2_;
     TQue<QuePosition::CO1, BUFFER_NUM> qCO1_;
-    TQue<QuePosition::C1, 1> qBiasC1_;
+    TQue<QuePosition::C1, 16> qBiasC1_;
     TQue<QuePosition::C2, 1> qBiasC2_;
 
     TQue<QuePosition::VECIN, BUFFER_NUM> inQueue_;
@@ -2186,6 +2212,7 @@ private:
     GlobalTensor<T> yGm_;
     GlobalTensor<T> wsXGm_;
     GlobalTensor<T> wsWGm_;
+    GlobalTensor<T> wsWGm2_;
     GlobalTensor<float> wsBiasGm_;
     GlobalTensor<T> wsYGm_;
 
@@ -2215,6 +2242,7 @@ private:
     int64_t padRightEff_ = 0;
     int64_t wsHStride_ = 1;
     int64_t extraZeroRows_ = 0;
+    int64_t tEntry_ = 0;
     int64_t wsXTotalElems_ = 0;
     int64_t wsWPerCoBlkElems_ = 0;
     int64_t wsBiasPerCoBlkElems_ = 0;
@@ -2236,6 +2264,13 @@ private:
     int32_t k1L1_ = 1;
     int32_t ihLoadMax_ = 1;
     int32_t tileOrder_ = 0;
+    int32_t yMode_ = 0;
+    int64_t l1SliceElems_ = 0;
+    int64_t bandBegin_ = 0;
+    int64_t bandCnt_ = 0;
+    int32_t wbCnt_ = 0;
+    int64_t wbCoBlk_[16] = {0};
+    int32_t wSplit_ = 0;
 
     int64_t aicId_ = 0;
     int64_t subId_ = 0;
@@ -2314,11 +2349,15 @@ __aicore__ inline void ConvTranspose2DDirectConv<T>::Init(
     k1L1_ = tilingData->colBatchSlots;
     ihLoadMax_ = tilingData->rowsPerCore;
     tileOrder_ = tilingData->extraRows;
+    yMode_ = tilingData->tinyTasksPerPair;
     k1Base_ = (tilingData->cacheW > 0) ? tilingData->cacheW : 4;
     wsHStride_ = (tilingData->ohBatch > 0) ? static_cast<int64_t>(tilingData->ohBatch) : hIn_;
     extraZeroRows_ = wsHStride_ - hIn_;
 
     c1Total_ = CeilDiv(cIn_, C0);
+    if (yMode_ != 0) {
+        l1SliceElems_ = c1Total_ * static_cast<int64_t>(ihLoadMax_) * wIn_ * C0;
+    }
     n1CoPerTile_ = CeilDiv(static_cast<int64_t>(coTile_), 16);
     n1Max_ = n1CoPerTile_ * s2_;
     nPadMax_ = n1Max_ * 16;
@@ -2376,17 +2415,44 @@ __aicore__ inline void ConvTranspose2DDirectConv<T>::Init(
     }
     yGm_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(y), static_cast<uint64_t>(n_ * yBatchStride_));
 
-    GM_ADDR userWs = GetUserWorkspace(workspace);
+    GM_ADDR userWs = workspace - SYS_WS_BYTES;
     const uint64_t wsWTotal = static_cast<uint64_t>(coBlocks_) * static_cast<uint64_t>(wsWPerCoBlkElems_);
     wsBiasPerCoBlkElems_ = CeilAlign(nPadMax_, 64);
     const uint64_t wsBiasTotal = (hasBias_ != 0)
         ? (static_cast<uint64_t>(coBlocks_) * static_cast<uint64_t>(wsBiasPerCoBlkElems_))
         : 0ULL;
-    GM_ADDR wWsPtr = userWs + static_cast<uint64_t>(wsXTotalElems_) * sizeof(T);
+    GM_ADDR wWsPtr = userWs + ((yMode_ != 0) ? 0ULL : static_cast<uint64_t>(wsXTotalElems_) * sizeof(T));
     GM_ADDR biasWsPtr = wWsPtr + wsWTotal * sizeof(T);
     GM_ADDR yWsPtr = biasWsPtr + wsBiasTotal * sizeof(float);
-    wsXGm_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(userWs), static_cast<uint64_t>(wsXTotalElems_));
-    wsWGm_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(wWsPtr), wsWTotal);
+    // y modes 2 and 3: the packed weights of co blocks [0, wSplit_) go into y, behind the image (2) or over it once
+    // every AIC holds its bands in L1 (3); the co blocks beyond that and then the bias stay in the declared
+    // workspace.  With every co block in y the bias follows the weights there and only the slots are declared.
+    wSplit_ = (yMode_ >= 2) ? tilingData->tinyRowsPerTask : static_cast<int32_t>(coBlocks_);
+    if (wSplit_ < 0 || wSplit_ > coBlocks_) {
+        wSplit_ = static_cast<int32_t>(coBlocks_);
+    }
+    GM_ADDR w2WsPtr = nullptr;
+    if (yMode_ >= 2) {
+        wWsPtr = y + ((yMode_ == 2) ? static_cast<uint64_t>(wsXTotalElems_) * sizeof(T) : 0ULL);
+        if (wSplit_ < coBlocks_) {
+            w2WsPtr = userWs;
+            biasWsPtr = w2WsPtr + static_cast<uint64_t>(coBlocks_ - wSplit_) * static_cast<uint64_t>(wsWPerCoBlkElems_) * sizeof(T);
+            yWsPtr = biasWsPtr + wsBiasTotal * sizeof(float);
+        } else {
+            biasWsPtr = wWsPtr + wsWTotal * sizeof(T);
+            yWsPtr = userWs;
+        }
+    }
+    wsWGm_.SetGlobalBuffer(
+        reinterpret_cast<__gm__ T*>(wWsPtr),
+        static_cast<uint64_t>(wSplit_) * static_cast<uint64_t>(wsWPerCoBlkElems_));
+    if (w2WsPtr != nullptr) {
+        wsWGm2_.SetGlobalBuffer(
+            reinterpret_cast<__gm__ T*>(w2WsPtr),
+            static_cast<uint64_t>(coBlocks_ - wSplit_) * static_cast<uint64_t>(wsWPerCoBlkElems_));
+    }
+    wsXGm_.SetGlobalBuffer(
+        reinterpret_cast<__gm__ T*>((yMode_ != 0) ? y : userWs), static_cast<uint64_t>(wsXTotalElems_));
     if (hasBias_ != 0) {
         wsBiasGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(biasWsPtr), wsBiasTotal);
     }
@@ -2407,6 +2473,24 @@ __aicore__ inline void ConvTranspose2DDirectConv<T>::Init(
         const int64_t remTiles = totalTiles_ % usedCoreNum_;
         tileBegin_ = aicId_ * tilesPerAic + (aicId_ < remTiles ? aicId_ : remTiles);
         tileEnd_ = tileBegin_ + tilesPerAic + (aicId_ < remTiles ? 1 : 0);
+        if (yMode_ != 0) {
+            // tileOrder 1: the bands (n, qh block) are the outer index, coBlocks tiles per band
+            bandBegin_ = tileBegin_ / coBlocks_;
+            bandCnt_ = (tileEnd_ - 1) / coBlocks_ - bandBegin_ + 1;
+        }
+        if (yMode_ >= 2) {
+            // the packed weights of every co block in this core's tile range are read into L1 once (tile order 1)
+            for (int64_t t = tileBegin_; t < tileEnd_ && wbCnt_ < 16; ++t) {
+                const int64_t cb = t % coBlocks_;
+                int32_t j = 0;
+                while (j < wbCnt_ && wbCoBlk_[j] != cb) {
+                    ++j;
+                }
+                if (j == wbCnt_) {
+                    wbCoBlk_[wbCnt_++] = cb;
+                }
+            }
+        }
     }
 
     if (aicId_ >= usedCoreNum_) {
@@ -2417,10 +2501,13 @@ __aicore__ inline void ConvTranspose2DDirectConv<T>::Init(
         const int64_t kBase = static_cast<int64_t>(k1Base_) * C0;
         pipe_.InitBuffer(
             qA1_, 1,
-            static_cast<uint32_t>(static_cast<int64_t>(c1L1_) * static_cast<int64_t>(ihLoadMax_) * wIn_ * C0 * sizeof(T)));
+            static_cast<uint32_t>(static_cast<int64_t>((yMode_ != 0) ? bandCnt_ * c1Total_ : c1L1_) *
+                                  static_cast<int64_t>(ihLoadMax_) * wIn_ * C0 * sizeof(T)));
         pipe_.InitBuffer(
             qB1_, 1,
-            static_cast<uint32_t>(static_cast<int64_t>(k1L1_) * nPadMax_ * C0 * sizeof(T)));
+            static_cast<uint32_t>(((yMode_ >= 2) ? static_cast<int64_t>(wbCnt_) * wsWPerCoBlkElems_
+                                                : static_cast<int64_t>(k1L1_) * nPadMax_ * C0) *
+                                  static_cast<int64_t>(sizeof(T))));
         pipe_.InitBuffer(
             qA2_, BUFFER_NUM,
             static_cast<uint32_t>(static_cast<int64_t>(mBase_) * kBase * sizeof(T)));
@@ -2431,7 +2518,7 @@ __aicore__ inline void ConvTranspose2DDirectConv<T>::Init(
             qCO1_, BUFFER_NUM,
             static_cast<uint32_t>(static_cast<int64_t>(mBase_) * nPadMax_ * sizeof(float)));
         if (hasBias_ != 0) {
-            pipe_.InitBuffer(qBiasC1_, 1, 1024U);
+            pipe_.InitBuffer(qBiasC1_, (yMode_ >= 2) ? static_cast<uint32_t>(wbCnt_) : 1U, 1024U);
             pipe_.InitBuffer(qBiasC2_, 1, 1024U);
         }
     }
@@ -2451,7 +2538,7 @@ __aicore__ inline void ConvTranspose2DDirectConv<T>::Init(
             const uint32_t offBytes = static_cast<uint32_t>(
                 offChBatch_ * (fusePh2_ ? (2 * fuseQhBatch_ * wOut_) : wOutPad_) * sizeof(uint32_t));
             pipe_.InitBuffer(offBuf_, offBytes);
-            if ((qW_ % 16) != 0) {
+            if ((qW_ % 16) != 0 || (mBase_ % qW_) != 0) {
                 pipe_.InitBuffer(partOffBuf_, offBytes);
             }
             InitPolyphaseOffsets();
@@ -2755,6 +2842,12 @@ __aicore__ inline void ConvTranspose2DDirectConv<T>::PackWsWGlobal()
         const int64_t n1CoCur = CeilDiv(coBlkCnt, 16);
         const int64_t n1Cur = n1CoCur * s2_;
         const int64_t wsWCoBase = coBlk * wsWPerCoBlkElems_;
+        GlobalTensor<T> wsWDst = wsWGm_;
+        int64_t wsWDstBase = 0;
+        if (coBlk >= wSplit_) {
+            wsWDst = wsWGm2_;
+            wsWDstBase = static_cast<int64_t>(wSplit_) * wsWPerCoBlkElems_;
+        }
 
         const int64_t coBase = n1CoGlobal * 16;
         const int64_t c0Valid = ((cIn_ - c1 * C0) < C0) ? (cIn_ - c1 * C0) : C0;
@@ -2868,14 +2961,14 @@ __aicore__ inline void ConvTranspose2DDirectConv<T>::PackWsWGlobal()
                         static_cast<uint16_t>(s2_ * 16),
                         0,
                         static_cast<uint16_t>((n1Cur - s2_) * 16)};
-                    DataCopy(wsWGm_[dstGmOff], ubOutReady, gmParams);
+                    DataCopy(wsWDst[dstGmOff - wsWDstBase], ubOutReady, gmParams);
                 } else {
                     const DataCopyParams gmHalfParams{static_cast<uint16_t>(s2_), 8, 0, 8};
                     for (int64_t kRel = 0; kRel < kChunk; ++kRel) {
                         const int64_t dstGmOff =
                             wsWCoBase + ((c1 * kEffSize_ + kStart + kRel) * n1Cur + n1CoLocal * s2_) * FRAC_ELEMS +
                             n0Off * C0;
-                        DataCopy(wsWGm_[dstGmOff], ubOutReady[kRel * s2_ * blkElems], gmHalfParams);
+                        DataCopy(wsWDst[dstGmOff - wsWDstBase], ubOutReady[kRel * s2_ * blkElems], gmHalfParams);
                     }
                 }
                 outQueue_.FreeTensor(ubOutReady);
@@ -2961,6 +3054,75 @@ __aicore__ inline void ConvTranspose2DDirectConv<T>::LoadL1AChunk(
     }
 }
 
+// y mode: rows [ihStart, ihStart + ihLoadCnt) of every channel block of image nIdx from the x image in y
+// into one compact L1 slice [c1][ihLoadCnt][wIn][C0] (the layout LoadL1AChunk produces for a full set of
+// channel blocks).
+template <typename T>
+__aicore__ inline void ConvTranspose2DDirectConv<T>::LoadL1YBand(
+    const LocalTensor<T>& dst, int64_t nIdx, int64_t ihStart, int64_t ihLoadCnt)
+{
+    const int64_t wsSliceElems = wsHStride_ * wIn_ * C0;
+    const int64_t srcBase = (nIdx * c1Total_) * wsSliceElems + ihStart * wIn_ * C0;
+    const int64_t blockLen32B = ihLoadCnt * wIn_ * C0 * static_cast<int64_t>(sizeof(T)) / 32;
+    const int64_t srcGap32B = (wsHStride_ - ihLoadCnt) * wIn_ * C0 * static_cast<int64_t>(sizeof(T)) / 32;
+    if (srcGap32B == 0) {
+        DataCopy(dst, wsXGm_[srcBase], static_cast<uint32_t>(c1Total_ * ihLoadCnt * wIn_ * C0));
+    } else {
+        DataCopyParams dcParams{
+            static_cast<uint16_t>(c1Total_),
+            static_cast<uint16_t>(blockLen32B),
+            static_cast<uint16_t>(srcGap32B),
+            0};
+        DataCopy(dst, wsXGm_[srcBase], dcParams);
+    }
+}
+
+template <typename T>
+__aicore__ inline int32_t ConvTranspose2DDirectConv<T>::WbIndexOf(int64_t coBlk) const
+{
+    for (int32_t j = 0; j < wbCnt_; ++j) {
+        if (wbCoBlk_[j] == coBlk) {
+            return j;
+        }
+    }
+    return 0;
+}
+
+// y modes 2 and 3: the packed weights of this AIC's co blocks go into L1 once and stay there; the bias vectors too.
+template <typename T>
+__aicore__ inline void ConvTranspose2DDirectConv<T>::LoadL1WeightsAll(
+    LocalTensor<T>& l1bBase, LocalTensor<float>* c1BiasAll)
+{
+    l1bBase = qB1_.AllocTensor<T>();
+    for (int32_t i = 0; i < wbCnt_; ++i) {
+        const int64_t cb = wbCoBlk_[i];
+        GlobalTensor<T> src = wsWGm_;
+        int64_t cbRel = cb;
+        if (cb >= wSplit_) {
+            src = wsWGm2_;
+            cbRel = cb - wSplit_;
+        }
+        DataCopy(
+            l1bBase[static_cast<int64_t>(i) * wsWPerCoBlkElems_], src[cbRel * wsWPerCoBlkElems_],
+            static_cast<uint32_t>(wsWPerCoBlkElems_));
+    }
+    qB1_.EnQue(l1bBase);
+    l1bBase = qB1_.DeQue<T>();
+    if (hasBias_ != 0) {
+        for (int32_t i = 0; i < wbCnt_; ++i) {
+            int64_t coCnt = cOut_ - wbCoBlk_[i] * static_cast<int64_t>(coTile_);
+            if (coCnt > coTile_) {
+                coCnt = coTile_;
+            }
+            const int64_t nPadCur = CeilDiv(coCnt, 16) * s2_ * 16;
+            LocalTensor<float> cb = qBiasC1_.AllocTensor<float>();
+            DataCopy(cb, wsBiasGm_[wbCoBlk_[i] * wsBiasPerCoBlkElems_], static_cast<uint32_t>(nPadCur));
+            c1BiasAll[i] = cb;
+        }
+    }
+    PipeBarrier<PIPE_ALL>();
+}
+
 template <typename T>
 __aicore__ inline void ConvTranspose2DDirectConv<T>::ProcessAic()
 {
@@ -2971,13 +3133,68 @@ __aicore__ inline void ConvTranspose2DDirectConv<T>::ProcessAic()
     constexpr uint16_t FLAG_Y_READY[2] = {FLAG_Y_READY_0, FLAG_Y_READY_1};
     constexpr uint16_t FLAG_Y_DONE[2] = {FLAG_Y_DONE_0, FLAG_Y_DONE_1};
 
+    if (yMode_ == 1) {
+        // the AIVs' weight pack is the first store into the declared workspace: it may start once every cube core
+        // is past the launch-time clear, i.e. once this block's AIC is here and all AIVs have seen theirs
+        CrossCoreSetFlag<CROSS_MODE_BLOCK, PIPE_MTE2>(FLAG_AIC_UP);
+    }
     // Wait ONCE for global collaborative PackWsXGlobal + PackWsWGlobal across all AIVs
     CrossCoreWaitFlag(FLAG_IN_READY);
+
+    LocalTensor<T> l1Base;
+    LocalTensor<T> l1bBase;
+    LocalTensor<float> c1BiasAll[16];
+    if (yMode_ != 0) {
+        // The x image sits in y and every tile's emit overwrites y: hold the rows of every band of this
+        // AIC in L1 and let nobody write y before all AICs are done (second barrier).
+        l1Base = qA1_.AllocTensor<T>();
+        for (int64_t band = bandBegin_; band < bandBegin_ + bandCnt_; ++band) {
+            const int64_t nIdx = band / qhBlocks_;
+            const int64_t qhStart = (band % qhBlocks_) * static_cast<int64_t>(qhTile_);
+            int64_t qhCnt = qH_ - qhStart;
+            if (qhCnt > qhTile_) {
+                qhCnt = qhTile_;
+            }
+            int64_t ihStart = qhStart - padTopEff_;
+            if (ihStart < 0) {
+                ihStart = 0;
+            }
+            int64_t ihEnd = qhStart + qhCnt - padTopEff_ + (kHEff_ - 1) * effDil_;
+            if (ihEnd > hIn_) {
+                ihEnd = hIn_;
+            }
+            const int64_t ihRealCnt = ihEnd - ihStart;
+            const int64_t mTotal = qhCnt * qW_;
+            const int64_t extraPadBottom = CeilDiv(CeilAlign(mTotal, 16), qW_) - qhCnt;
+            LoadL1YBand(
+                l1Base[(band - bandBegin_) * l1SliceElems_], nIdx, ihStart, ihRealCnt + extraPadBottom);
+        }
+        qA1_.EnQue(l1Base);
+        l1Base = qA1_.DeQue<T>();
+        if (yMode_ == 2) {
+            LoadL1WeightsAll(l1bBase, c1BiasAll);
+        }
+        CrossCoreSetFlag<CROSS_MODE_BLOCK, PIPE_MTE2>(FLAG_L1_DONE);
+        CrossCoreWaitFlag(FLAG_L1_GO);
+        if (yMode_ == 3) {
+            // every AIC holds the image: the AIVs pack the weights over it and every AIC reads them before an emit
+            CrossCoreWaitFlag(FLAG_W_READY);
+            LoadL1WeightsAll(l1bBase, c1BiasAll);
+            CrossCoreSetFlag<CROSS_MODE_BLOCK, PIPE_MTE2>(FLAG_WL_DONE);
+            CrossCoreWaitFlag(FLAG_WL_GO);
+        }
+    }
+    if (yMode_ >= 2 && WS_READY_AIC_CYCLES > 0) {
+        // diagnostic: the first slot store (Fixpipe) behind a time wait.  Not needed: FLAG_L1_GO is behind the
+        // L1 fill of every cube core, so every launch-time clear of the workspace front is over
+        while (GetSystemCycle() - tEntry_ < WS_READY_AIC_CYCLES) {
+        }
+    }
 
     const int64_t wsYBase = aicId_ * 2 * wsYSlotElems_;
     const int64_t wsSliceElems = wsHStride_ * wIn_ * C0;
     const bool l1aPreloadAll = (static_cast<int64_t>(c1L1_) >= c1Total_);
-    const bool l1bPreloadAll = (static_cast<int64_t>(k1L1_) >= c1Total_ * kEffSize_);
+    const bool l1bPreloadAll = (yMode_ >= 2) || (static_cast<int64_t>(k1L1_) >= c1Total_ * kEffSize_);
 
     LoadData3DParamsV2<T> load3dParams{};
     load3dParams.l1W = static_cast<uint16_t>(wIn_);
@@ -3062,7 +3279,11 @@ __aicore__ inline void ConvTranspose2DDirectConv<T>::ProcessAic()
         mmParams.n = static_cast<uint16_t>(nPad);
         fpParams.nSize = static_cast<uint16_t>(nPad);
 
-        if (l1aPreloadAll) {
+        if (l1aPreloadAll && yMode_ != 0) {
+            const int64_t band = nIdx * qhBlocks_ + qhStart / static_cast<int64_t>(qhTile_);
+            l1aPre = l1Base[(band - bandBegin_) * l1SliceElems_];
+            l1aValid = true;
+        } else if (l1aPreloadAll) {
             if (!l1aValid || nIdx != cachedN || ihStart != cachedIhStart || ihLoadCnt != cachedIhLoadCnt) {
                 if (l1aValid) {
                     qA1_.FreeTensor(l1aPre);
@@ -3084,14 +3305,18 @@ __aicore__ inline void ConvTranspose2DDirectConv<T>::ProcessAic()
                     qBiasC2_.FreeTensor(c2BiasPre);
                     c2BiasValid = false;
                 }
-                LocalTensor<float> c1Bias = qBiasC1_.AllocTensor<float>();
-                DataCopy(c1Bias, wsBiasGm_[coBlk * wsBiasPerCoBlkElems_], static_cast<uint32_t>(nPad));
-                qBiasC1_.EnQue(c1Bias);
-                LocalTensor<float> c1BiasReady = qBiasC1_.DeQue<float>();
                 LocalTensor<float> c2Bias = qBiasC2_.AllocTensor<float>();
-                DataCopy(c2Bias, c1BiasReady, static_cast<uint32_t>(nPad));
+                if (yMode_ >= 2) {
+                    DataCopy(c2Bias, c1BiasAll[WbIndexOf(coBlk)], static_cast<uint32_t>(nPad));
+                } else {
+                    LocalTensor<float> c1Bias = qBiasC1_.AllocTensor<float>();
+                    DataCopy(c1Bias, wsBiasGm_[coBlk * wsBiasPerCoBlkElems_], static_cast<uint32_t>(nPad));
+                    qBiasC1_.EnQue(c1Bias);
+                    LocalTensor<float> c1BiasReady = qBiasC1_.DeQue<float>();
+                    DataCopy(c2Bias, c1BiasReady, static_cast<uint32_t>(nPad));
+                    qBiasC1_.FreeTensor(c1BiasReady);
+                }
                 qBiasC2_.EnQue(c2Bias);
-                qBiasC1_.FreeTensor(c1BiasReady);
                 c2BiasPre = qBiasC2_.DeQue<float>();
                 c2BiasValid = true;
                 cachedBiasCoBlk = coBlk;
@@ -3099,14 +3324,17 @@ __aicore__ inline void ConvTranspose2DDirectConv<T>::ProcessAic()
         }
         if (l1bPreloadAll) {
             if (!l1bValid || coBlk != cachedCoBlk) {
-                if (l1bValid) {
+                if (l1bValid && yMode_ < 2) {
                     qB1_.FreeTensor(l1bPre);
-                    l1bValid = false;
                 }
-                LocalTensor<T> bBuf = qB1_.AllocTensor<T>();
-                DataCopy(bBuf, wsWGm_[wsWCoBase], static_cast<uint32_t>(c1Total_ * kEffSize_ * nPad * C0));
-                qB1_.EnQue(bBuf);
-                l1bPre = qB1_.DeQue<T>();
+                if (yMode_ >= 2) {
+                    l1bPre = l1bBase[WbIndexOf(coBlk) * wsWPerCoBlkElems_];
+                } else {
+                    LocalTensor<T> bBuf = qB1_.AllocTensor<T>();
+                    DataCopy(bBuf, wsWGm_[wsWCoBase], static_cast<uint32_t>(c1Total_ * kEffSize_ * nPad * C0));
+                    qB1_.EnQue(bBuf);
+                    l1bPre = qB1_.DeQue<T>();
+                }
                 l1bValid = true;
                 cachedCoBlk = coBlk;
             }
@@ -3229,11 +3457,22 @@ __aicore__ inline void ConvTranspose2DDirectConv<T>::ProcessAic()
         }
     }
 
-    if (l1aValid) {
+    if (yMode_ != 0) {
+        qA1_.FreeTensor(l1Base);
+    } else if (l1aValid) {
         qA1_.FreeTensor(l1aPre);
     }
     if (l1bValid) {
-        qB1_.FreeTensor(l1bPre);
+        qB1_.FreeTensor((yMode_ >= 2) ? l1bBase : l1bPre);
+    } else if (yMode_ >= 2) {
+        qB1_.FreeTensor(l1bBase);
+    }
+    if (yMode_ >= 2) {
+        for (int32_t i = 0; i < wbCnt_; ++i) {
+            if (hasBias_ != 0) {
+                qBiasC1_.FreeTensor(c1BiasAll[i]);
+            }
+        }
     }
     if (c2BiasValid) {
         qBiasC2_.FreeTensor(c2BiasPre);
@@ -3700,20 +3939,76 @@ __aicore__ inline void ConvTranspose2DDirectConv<T>::EmitWsY(
 }
 
 template <typename T>
+__aicore__ inline void ConvTranspose2DDirectConv<T>::WaitWsReady()
+{
+    while (GetSystemCycle() - tEntry_ < WS_READY_CYCLES) {
+    }
+}
+
+template <typename T>
 __aicore__ inline void ConvTranspose2DDirectConv<T>::ProcessAiv()
 {
     constexpr uint16_t FLAG_Y_READY[2] = {FLAG_Y_READY_0, FLAG_Y_READY_1};
     constexpr uint16_t FLAG_Y_DONE[2] = {FLAG_Y_DONE_0, FLAG_Y_DONE_1};
 
+    if (yMode_ == 0) {
+        WaitWsReady();
+    }
     // Collaboratively pack global wsX, wsW, and wsBias ONCE across all 2*usedCoreNum AIVs,
     // then sync all AIVs via pure hardware FFTS+ (mode 0x0) before signaling paired AIC (mode 0x2).
     PackWsXGlobal();
-    PackWsWGlobal();
-    PackWsBiasGlobal();
+    if (yMode_ == 1) {
+        // the image went to y; the weights and the bias are the first stores into the declared workspace: they
+        // wait for the AICs, not for a timer
+        CrossCoreWaitFlag(FLAG_AIC_UP);
+        CrossCoreSetFlag<0x0, PIPE_MTE3>(FLAG_AIV_SYNC);
+        CrossCoreWaitFlag(FLAG_AIV_SYNC);
+    }
+    if (yMode_ != 3) {
+        PackWsWGlobal();
+        PackWsBiasGlobal();
+    }
     PipeBarrier<PIPE_ALL>();
     CrossCoreSetFlag<0x0, PIPE_MTE3>(FLAG_AIV_SYNC);
     CrossCoreWaitFlag(FLAG_AIV_SYNC);
     CrossCoreSetFlag<CROSS_MODE_BLOCK, PIPE_MTE3>(FLAG_IN_READY);
+
+    if (yMode_ != 0) {
+        // The AIC holds this AIC's bands in L1; wait for every AIC before the first emit touches the image.
+        CrossCoreWaitFlag(FLAG_L1_DONE);
+        CrossCoreSetFlag<0x0, PIPE_MTE3>(FLAG_L1_SYNC);
+        CrossCoreWaitFlag(FLAG_L1_SYNC);
+        CrossCoreSetFlag<CROSS_MODE_BLOCK, PIPE_MTE3>(FLAG_L1_GO);
+    }
+    if (yMode_ == 3) {
+        // every AIC holds the image in L1: the packed weights and the bias may now go over it
+        if (wSplit_ < coBlocks_ && WS_READY_AIC_CYCLES > 0) {
+            // diagnostic: the co blocks beyond wSplit_ and the bias go into the declared workspace.  Its front is
+            // clear anyway: FLAG_L1_GO is behind the L1 fill of every cube core
+            WaitWsReady();
+        }
+        if (SPIN_E2 > 0) {
+            const int64_t t0 = GetSystemCycle();
+            while (GetSystemCycle() - t0 < SPIN_E2) {
+            }
+        }
+        PackWsWGlobal();
+        PackWsBiasGlobal();
+        PipeBarrier<PIPE_ALL>();
+        CrossCoreSetFlag<0x0, PIPE_MTE3>(FLAG_W_SYNC);
+        CrossCoreWaitFlag(FLAG_W_SYNC);
+        if (SPIN_E1 > 0) {
+            const int64_t t0 = GetSystemCycle();
+            while (GetSystemCycle() - t0 < SPIN_E1) {
+            }
+        }
+        CrossCoreSetFlag<CROSS_MODE_BLOCK, PIPE_MTE3>(FLAG_W_READY);
+        // no emit before every AIC holds its weights: the first tiles overwrite y[0, W)
+        CrossCoreWaitFlag(FLAG_WL_DONE);
+        CrossCoreSetFlag<0x0, PIPE_MTE3>(FLAG_WL_SYNC);
+        CrossCoreWaitFlag(FLAG_WL_SYNC);
+        CrossCoreSetFlag<CROSS_MODE_BLOCK, PIPE_MTE3>(FLAG_WL_GO);
+    }
 
     // Overlaps with AIC's first Mmad while AIC computes the initial output chunk
     if constexpr (sizeof(T) == 4) {
@@ -3754,6 +4049,7 @@ __aicore__ inline void ConvTranspose2DDirectConv<T>::ProcessAiv()
 template <typename T>
 __aicore__ inline void ConvTranspose2DDirectConv<T>::Process()
 {
+    tEntry_ = GetSystemCycle();
     if (aicId_ >= usedCoreNum_) {
         return;
     }
@@ -3784,6 +4080,9 @@ struct TinyArgs {
     int32_t tasksPerPair = 1;
     int32_t rowsPerTask = 1;
     int32_t banks = 1;
+    int32_t loadRowElems = 0;
+    int32_t phaseRowElems = 0;
+    GM_ADDR rowAddr = nullptr;
 };
 
 // The host packs those fields into four 64-bit words. All cores read the tiling buffer at the same
@@ -3816,9 +4115,54 @@ __aicore__ inline void LoadTinyArgs(GM_ADDR tiling, TinyArgs& a)
     a.tasksPerPair = static_cast<int32_t>((w2 >> 40) & 0xFF);
     a.rowsPerTask = static_cast<int32_t>(w3 & 0xFFFF);
     a.banks = static_cast<int32_t>((w3 >> 16) & 0xFF);
+    a.loadRowElems = static_cast<int32_t>((w3 >> 24) & 0xFF);
+    a.phaseRowElems = static_cast<int32_t>((w3 >> 32) & 0x1FF);
 }
 
 constexpr int32_t TINY_MAX_SHIFTS = 16;
+
+// The Tiny host admits a shape when its buffers fit into the platform's UB minus a reserve; the kernel
+// takes that room plus the table rows as one buffer and carves the rest out of it.
+constexpr uint32_t TINY_UB_POOL = 172032 + 2048;
+
+// One area of the Tiny kernel's single UB buffer: the Get<T>() of a TBuf, none of the bookkeeping.
+struct TinyBuf {
+    LocalTensor<uint8_t> view;
+
+    template <typename U>
+    __aicore__ inline LocalTensor<U> Get() const
+    {
+        return view.ReinterpretCast<U>();
+    }
+};
+
+// Start of a fp32 tensor in UB as a plain pointer.
+__aicore__ inline __ubuf__ float* TinyAddr(const LocalTensor<float>& t)
+{
+    return reinterpret_cast<__ubuf__ float*>(static_cast<uint64_t>(t.GetPhyAddr()));
+}
+
+// One tap over a contiguous fp32 range. kRepeat: the range is a whole number of 64-lane repeats
+// and the vector unit is in normal mask mode with the full mask, so the tap is one instruction.
+// Otherwise the caller keeps the unit in counter mode (SetMaskCount before its loop, SetMaskNorm
+// after it) and the tap writes the element count first. The Level-2 Axpy would switch the mode
+// five times per tap.
+template <bool kRepeat>
+__aicore__ inline void TinyTap(__ubuf__ float* dst, __ubuf__ float* src, float wVal, int32_t count)
+{
+    if ASCEND_IS_AIV {
+        if constexpr (kRepeat) {
+            AxpyIntrinsicsImpl<float, float>(dst, src, wVal, static_cast<uint8_t>(count >> 6),
+                UnaryRepeatParams(DEFAULT_BLK_STRIDE, DEFAULT_BLK_STRIDE, DEFAULT_REPEAT_STRIDE,
+                    DEFAULT_REPEAT_STRIDE));
+        } else {
+            SetVectorMask<float, MaskMode::COUNTER>(count);
+            AxpyIntrinsicsImpl<float, float>(dst, src, wVal, static_cast<uint8_t>(1),
+                UnaryRepeatParams(DEFAULT_BLK_STRIDE, DEFAULT_BLK_STRIDE, DEFAULT_REPEAT_STRIDE,
+                    DEFAULT_REPEAT_STRIDE));
+        }
+    }
+}
 
 /*!
  * \brief Tiny-shape kernel (TilingKey 6/7, AIV only).
@@ -3846,29 +4190,46 @@ private:
     __aicore__ inline void SeedLoadTables();
     __aicore__ inline void ExpandLoadTables();
     __aicore__ inline void SeedOffsetTable();
+    // One area of the single UB buffer, aligned the way TPipe::InitBuffer aligns a buffer.
+    __aicore__ inline void Carve(TinyBuf& buf, int64_t bytes)
+    {
+        const uint32_t size = static_cast<uint32_t>(CeilAlign(bytes, 32));
+        buf.view = ubBuf_.Get<uint8_t>()[ubUsed_];
+        buf.view.SetSize(size);
+        ubUsed_ += size;
+    }
     __aicore__ inline void ExpandOffsetTable();
+    __aicore__ inline void ExpandTables();
+    __aicore__ inline void IssueRows();
     __aicore__ inline void IssueInputs();
     __aicore__ inline void IssueX(int64_t nIdx);
     __aicore__ inline void PrepareX();
     __aicore__ inline void ComputeTask(int64_t coIdx, int64_t qLo, int64_t qHi);
+    template <bool kRepeat>
+    __aicore__ inline void TapLoop(int64_t coIdx, int64_t qLo, int64_t qHi);
     __aicore__ inline void EmitTask(int64_t nIdx, int64_t coIdx, int64_t qLo, int64_t qHi);
     __aicore__ inline float Weight(int64_t idx);
 
     TPipe pipe_;
     // x[nIdx] as loaded. For fp32 it is also the gather source and carries the zero region behind
     // the input; for fp16 that role belongs to xRawFBuf_.
-    TBuf<QuePosition::VECCALC> xRawBuf_;
-    TBuf<QuePosition::VECCALC> xRawFBuf_;
-    TBuf<QuePosition::VECCALC> xShiftBuf_;
-    TBuf<QuePosition::VECCALC> loadOffBuf_;
-    TBuf<QuePosition::VECCALC> wBuf_;
+    TinyBuf xRawBuf_;
+    TinyBuf xRawFBuf_;
+    TinyBuf xShiftBuf_;
+    TinyBuf loadOffBuf_;
+    TinyBuf wBuf_;
     // fp32 copy of w (fp16 input only), so that the per-tap weight read is a plain float load.
-    TBuf<QuePosition::VECCALC> wFBuf_;
-    TBuf<QuePosition::VECCALC> bBuf_;
-    TBuf<QuePosition::VECCALC> accBuf_;
-    TBuf<QuePosition::VECCALC> outFBuf_;
-    TBuf<QuePosition::VECCALC> outTBuf_;
-    TBuf<QuePosition::VECCALC> offBuf_;
+    TinyBuf wFBuf_;
+    TinyBuf bBuf_;
+    TinyBuf accBuf_;
+    TinyBuf outFBuf_;
+    TinyBuf outTBuf_;
+    TinyBuf offBuf_;
+    // Row 0 of every column-shift table, then row 0 of every output phase, copied in with the inputs.
+    TinyBuf rowBuf_;
+    // Every buffer above is an area of this one, handed out in turn by Carve().
+    TBuf<QuePosition::VECCALC> ubBuf_;
+    uint32_t ubUsed_ = 0;
 
     GlobalTensor<T> xGm_;
     GlobalTensor<T> wGm_;
@@ -3914,6 +4275,10 @@ private:
     int64_t yChannelStride_ = 0;
     int64_t yBatchStride_ = 0;
     int64_t pendingN_ = -1;
+    int32_t loadRowElems_ = 0;
+    int32_t phaseRowElems_ = 0;
+    int32_t rowInts_ = 0;
+    GM_ADDR rowAddr_ = nullptr;
 
     int32_t evM2V_ = 0;
     int32_t evVM2_ = 0;
@@ -3943,6 +4308,17 @@ __aicore__ inline void ConvTranspose2DTiny<T>::Init(
     tasksPerPair_ = (args.tasksPerPair > 0) ? args.tasksPerPair : 1;
     rowsPerTask_ = (args.rowsPerTask > 0) ? args.rowsPerTask : 1;
     banks_ = (args.banks > 0) ? args.banks : 1;
+    loadRowElems_ = args.loadRowElems;
+    phaseRowElems_ = args.phaseRowElems;
+    rowAddr_ = args.rowAddr;
+    pipe_.InitBuffer(ubBuf_, TINY_UB_POOL);
+    if (loadRowElems_ > 0) {
+        // Whole 32-byte blocks of the tiling data: the load rows, then the phase rows. The copy is the
+        // first thing a core issues, so its latency hides behind the buffer set-up below.
+        rowInts_ = static_cast<int32_t>(CeilAlign(static_cast<int64_t>(loadRowElems_) + phaseRowElems_, 8));
+        Carve(rowBuf_, rowInts_ * static_cast<int32_t>(sizeof(int32_t)));
+        IssueRows();
+    }
     totalTasks_ = n_ * cOut_ * tasksPerPair_;
 
     xBatchStride_ = cIn_ * hIn_ * wIn_;
@@ -3988,46 +4364,66 @@ __aicore__ inline void ConvTranspose2DTiny<T>::Init(
     // elements because the row offsets of the load table are added to the sentinel too.
     const int64_t srcFloats = xElems_ + xTotal_ + 8;
     if constexpr (sizeof(T) == 2) {
-        pipe_.InitBuffer(xRawBuf_, static_cast<uint32_t>(xElems_ * static_cast<int64_t>(sizeof(T))));
-        pipe_.InitBuffer(xRawFBuf_, static_cast<uint32_t>(srcFloats * static_cast<int64_t>(sizeof(float))));
-        pipe_.InitBuffer(wFBuf_, static_cast<uint32_t>(CeilAlign(wElems_ * static_cast<int64_t>(sizeof(float)), 32)));
+        Carve(xRawBuf_, xElems_ * static_cast<int64_t>(sizeof(T)));
+        Carve(xRawFBuf_, srcFloats * static_cast<int64_t>(sizeof(float)));
     } else {
-        pipe_.InitBuffer(xRawBuf_, static_cast<uint32_t>(srcFloats * static_cast<int64_t>(sizeof(float))));
+        Carve(xRawBuf_, srcFloats * static_cast<int64_t>(sizeof(float)));
     }
-    pipe_.InitBuffer(xShiftBuf_, static_cast<uint32_t>(shiftCount_ * stageElems_ * static_cast<int64_t>(sizeof(float))));
-    pipe_.InitBuffer(loadOffBuf_, static_cast<uint32_t>(shiftCount_ * stageElems_ * static_cast<int64_t>(sizeof(uint32_t))));
-    pipe_.InitBuffer(wBuf_, static_cast<uint32_t>(CeilAlign(wElems_ * static_cast<int64_t>(sizeof(T)), 32)));
+    Carve(loadOffBuf_, shiftCount_ * stageElems_ * static_cast<int64_t>(sizeof(uint32_t)));
+    Carve(wBuf_, CeilAlign(wElems_ * static_cast<int64_t>(sizeof(T)), 32));
     if (hasBias_ != 0) {
-        pipe_.InitBuffer(bBuf_, static_cast<uint32_t>(CeilAlign(cOut_ * static_cast<int64_t>(sizeof(float)), 32)));
+        Carve(bBuf_, CeilAlign(cOut_ * static_cast<int64_t>(sizeof(float)), 32));
     }
-    pipe_.InitBuffer(accBuf_, static_cast<uint32_t>(static_cast<int64_t>(banks_) * bankElems_ * static_cast<int64_t>(sizeof(float))));
     if (stride_ > 1) {
-        pipe_.InitBuffer(outFBuf_, static_cast<uint32_t>(rowsPerTask_ * outRow_ * static_cast<int64_t>(sizeof(float))));
-        pipe_.InitBuffer(offBuf_, static_cast<uint32_t>(stride_ * rowsPerTask_ * outRow_ * static_cast<int64_t>(sizeof(uint32_t))));
+        Carve(offBuf_, stride_ * rowsPerTask_ * outRow_ * static_cast<int64_t>(sizeof(uint32_t)));
     }
-    if constexpr (sizeof(T) == 2) {
-        pipe_.InitBuffer(outTBuf_, static_cast<uint32_t>(rowsPerTask_ * outRow_ * static_cast<int64_t>(sizeof(T))));
-    }
-
-    evM2V_ = pipe_.FetchEventID(HardEvent::MTE2_V);
-    evVM2_ = pipe_.FetchEventID(HardEvent::V_MTE2);
-    evVM3_ = pipe_.FetchEventID(HardEvent::V_MTE3);
-    evM3V_ = pipe_.FetchEventID(HardEvent::MTE3_V);
-    evM2S_ = pipe_.FetchEventID(HardEvent::MTE2_S);
 
     // Table seeds are scalar writes into UB. The barrier that publishes them goes out while no
-    // transfer is in flight, so it does not wait for one; the vector expansions that follow the
-    // transfers only need vector-pipe barriers and overlap the transfer latency.
-    SeedLoadTables();
-    if (stride_ > 1) {
+    // transfer is in flight, so it does not wait for one. With the host's rows for both tables nothing
+    // is seeded, so nothing has to be published and the rows transfer stays in flight.
+    if (loadRowElems_ == 0) {
+        SeedLoadTables();
+    }
+    if (stride_ > 1 && phaseRowElems_ == 0) {
         SeedOffsetTable();
     }
-    PipeBarrier<PIPE_ALL>();
+    if (loadRowElems_ == 0 || (stride_ > 1 && phaseRowElems_ == 0)) {
+        PipeBarrier<PIPE_ALL>();
+    }
+    // The transfers go out as soon as their buffers exist. The remaining setup and the vector
+    // expansions that follow only need vector-pipe barriers and overlap the transfer latency.
     IssueInputs();
-    ExpandLoadTables();
+    if constexpr (sizeof(T) == 2) {
+        Carve(wFBuf_, CeilAlign(wElems_ * static_cast<int64_t>(sizeof(float)), 32));
+        Carve(outTBuf_, rowsPerTask_ * outRow_ * static_cast<int64_t>(sizeof(T)));
+    }
+    Carve(xShiftBuf_, shiftCount_ * stageElems_ * static_cast<int64_t>(sizeof(float)));
+    Carve(accBuf_, static_cast<int64_t>(banks_) * bankElems_ * static_cast<int64_t>(sizeof(float)));
     if (stride_ > 1) {
+        Carve(outFBuf_, rowsPerTask_ * outRow_ * static_cast<int64_t>(sizeof(float)));
+    }
+    if (loadRowElems_ > 0) {
+        // The rows were the first transfer out, so they arrive while w, b and x are still on the way.
+        WaitFlag<HardEvent::MTE2_V>(evM2V_);
+        ExpandTables();
+    } else {
+        ExpandLoadTables();
+    }
+    if (stride_ > 1 && phaseRowElems_ == 0) {
         ExpandOffsetTable();
     }
+}
+
+// The host's table rows travel with w and the first x: one block transfer of the used part of the array,
+// issued before anything else, with an MTE2_V flag right behind it, so that the table expansions can run
+// before w and x have arrived.
+template <typename T>
+__aicore__ inline void ConvTranspose2DTiny<T>::IssueRows()
+{
+    GlobalTensor<int32_t> g;
+    g.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(rowAddr_), static_cast<uint64_t>(rowInts_));
+    DataCopy(rowBuf_.Get<int32_t>(), g, static_cast<uint32_t>(rowInts_));
+    SetFlag<HardEvent::MTE2_V>(evM2V_);
 }
 
 // Gather table from the contiguous fp32 copy of x into one shifted buffer per distinct column
@@ -4160,6 +4556,59 @@ __aicore__ inline void ConvTranspose2DTiny<T>::IssueX(int64_t nIdx)
     pendingN_ = nIdx;
 }
 
+// With the host's rows: row 0 of every valid shift table is the host's row, the other rows follow by
+// doubling; the output-phase tables start from the host's row 0 in the same way, every phase per step.
+template <typename T>
+__aicore__ inline void ConvTranspose2DTiny<T>::ExpandTables()
+{
+    LocalTensor<int32_t> offInt = loadOffBuf_.Get<int32_t>();
+    LocalTensor<int32_t> rows = rowBuf_.Get<int32_t>();
+    for (int32_t sh = 0; sh < shiftCount_; ++sh) {
+        if (!shiftValid_[sh]) {
+            continue;
+        }
+        Adds(offInt[static_cast<int64_t>(sh) * stageElems_], rows[static_cast<int64_t>(sh) * lr_],
+            static_cast<int32_t>(0), static_cast<int32_t>(lr_));
+    }
+    // The doubling below reads row 0 and its own earlier rows back; one step covers every shift, so
+    // the shifts share a barrier.
+    PipeBarrier<PIPE_V>();
+    int64_t filled = lr_;
+    while (filled < stageElems_) {
+        const int64_t rem = stageElems_ - filled;
+        const int64_t chunk = (rem < filled) ? rem : filled;
+        // Row 0 holds the first lr_ entries, every other row is row 0 moved by its row index.
+        const int32_t add = static_cast<int32_t>((filled / lr_) * wIn_ * static_cast<int64_t>(sizeof(float)));
+        for (int32_t sh = 0; sh < shiftCount_; ++sh) {
+            if (!shiftValid_[sh]) {
+                continue;
+            }
+            const int64_t base = static_cast<int64_t>(sh) * stageElems_;
+            Adds(offInt[base + filled], offInt[base], add, static_cast<int32_t>(chunk));
+        }
+        PipeBarrier<PIPE_V>();
+        filled += chunk;
+    }
+    if (stride_ > 1 && phaseRowElems_ > 0) {
+        LocalTensor<int32_t> phaseOff = offBuf_.Get<int32_t>();
+        const int64_t rowInts = static_cast<int64_t>(rowsPerTask_) * outRow_;
+        for (int64_t r = 0; r < stride_; ++r) {
+            Adds(phaseOff[r * rowInts], rows[loadRowElems_ + r * outRow_], static_cast<int32_t>(0),
+                static_cast<int32_t>(outRow_));
+        }
+        PipeBarrier<PIPE_V>();
+        for (int64_t q = 1; q < rowsPerTask_; ++q) {
+            // The rows are derived from row 0 and written to disjoint ranges.
+            for (int64_t r = 0; r < stride_; ++r) {
+                Adds(phaseOff[r * rowInts + q * outRow_], phaseOff[r * rowInts],
+                    static_cast<int32_t>(q * lr_ * static_cast<int64_t>(sizeof(float))),
+                    static_cast<int32_t>(outRow_));
+            }
+        }
+        PipeBarrier<PIPE_V>();
+    }
+}
+
 // Waits for the x transfer, then builds the zero region and the shifted fp32 buffers.
 template <typename T>
 __aicore__ inline void ConvTranspose2DTiny<T>::PrepareX()
@@ -4201,14 +4650,44 @@ __aicore__ inline float ConvTranspose2DTiny<T>::Weight(int64_t idx)
     }
 }
 
-// Compact rows [qLo, qHi) of (n, coIdx), all phase buckets. The banks break the read-after-write
-// chain of back-to-back Axpys: consecutive taps land in different banks and are summed at the end.
+// A tap whose range is a whole number of 64-lane repeats needs no mask write, so a task whose
+// every tap has such a range runs its loop in normal mask mode (TapLoop<true>).
 template <typename T>
 __aicore__ inline void ConvTranspose2DTiny<T>::ComputeTask(int64_t coIdx, int64_t qLo, int64_t qHi)
 {
     SetFlag<HardEvent::MTE3_V>(evM3V_);
     WaitFlag<HardEvent::MTE3_V>(evM3V_);
 
+    // A repeat count has to fit the instruction: at most 255 repeats of a tap.
+    bool allAligned = qh_ * lr_ <= 255 * 64;
+    for (int64_t kh = 0; allAligned && kh < kH_; ++kh) {
+        const int64_t g = FloorDiv(kh * dilation_ - padding_, stride_);
+        int64_t lo = (g > 0) ? g : 0;
+        int64_t hi = (hIn_ + g < qh_) ? hIn_ + g : qh_;
+        if (lo < qLo) {
+            lo = qLo;
+        }
+        if (hi > qHi) {
+            hi = qHi;
+        }
+        if (hi > lo && (((hi - lo) * lr_) & 63) != 0) {
+            allAligned = false;
+        }
+    }
+    if (allAligned) {
+        TapLoop<true>(coIdx, qLo, qHi);
+    } else {
+        TapLoop<false>(coIdx, qLo, qHi);
+    }
+}
+
+// Compact rows [qLo, qHi) of (n, coIdx), all phase buckets. The banks break the read-after-write
+// chain of back-to-back taps: consecutive taps land in different banks and are summed at the end.
+// The loop indexes through locals only; the weight and source offsets run by increments.
+template <typename T>
+template <bool kRepeat>
+__aicore__ inline void ConvTranspose2DTiny<T>::TapLoop(int64_t coIdx, int64_t qLo, int64_t qHi)
+{
     LocalTensor<float> acc = accBuf_.Get<float>();
     LocalTensor<float> xShift = xShiftBuf_.Get<float>();
     const float biasVal = (hasBias_ != 0) ? bBuf_.Get<float>().GetValue(coIdx) : 0.0f;
@@ -4218,6 +4697,22 @@ __aicore__ inline void ConvTranspose2DTiny<T>::ComputeTask(int64_t coIdx, int64_
     }
     PipeBarrier<PIPE_V>();
 
+    __ubuf__ float* accBase = TinyAddr(acc);
+    __ubuf__ float* xBase = TinyAddr(xShift);
+    __ubuf__ float* wTab;
+    if constexpr (sizeof(T) == 2) {
+        wTab = TinyAddr(wFBuf_.Get<float>());
+    } else {
+        wTab = TinyAddr(wBuf_.Get<float>());
+    }
+    // The offsets are 32-bit; 64-bit arithmetic would cost twice per term.
+    const int32_t bankMask = static_cast<int32_t>(banks_ - 1);
+    const uint32_t bankElems32 = static_cast<uint32_t>(bankElems_);
+    const uint32_t wStep32 = static_cast<uint32_t>(cOut_ * kH_ * kW_);
+    const uint32_t rowStep32 = static_cast<uint32_t>(hIn_ * lr_);
+    if constexpr (!kRepeat) {
+        SetMaskCount();
+    }
     int32_t slot = 0;
     for (int64_t kh = 0; kh < kH_; ++kh) {
         const int64_t a = kh * dilation_ - padding_;
@@ -4243,12 +4738,45 @@ __aicore__ inline void ConvTranspose2DTiny<T>::ComputeTask(int64_t coIdx, int64_
             const int64_t dstBase = bucket * rowsPerTask_ * lr_ + (lo - qLo) * lr_;
             const int64_t srcBase = static_cast<int64_t>(sh) * stageElems_ + (lo - g) * lr_;
             const int32_t count = static_cast<int32_t>((tapHi - lo) * lr_);
-            for (int64_t ci = 0; ci < cIn_; ++ci) {
-                const float wVal = Weight(((ci * cOut_ + coIdx) * kH_ + kh) * kW_ + kw);
-                Axpy(acc[static_cast<int64_t>(slot & (banks_ - 1)) * bankElems_ + dstBase],
-                    xShift[srcBase + ci * hIn_ * lr_], wVal, count);
+            const uint32_t dstOff = static_cast<uint32_t>(dstBase);
+            uint32_t wOff = static_cast<uint32_t>((coIdx * kH_ + kh) * kW_ + kw);
+            uint32_t srcOff = static_cast<uint32_t>(srcBase);
+            // Rounds of four taps, one per bank, with the bank addresses fixed for the (kh, kw)
+            // group; a round starts in bank 0, so every group does too. Each weight is loaded one
+            // tap ahead of its use.
+            int64_t ci = 0;
+            if (banks_ == 4 && (cIn_ & 3) == 0) {
+                __ubuf__ float* const dp0 = accBase + dstOff;
+                __ubuf__ float* const dp1 = accBase + dstOff + bankElems32;
+                __ubuf__ float* const dp2 = accBase + dstOff + 2 * bankElems32;
+                __ubuf__ float* const dp3 = accBase + dstOff + 3 * bankElems32;
+                float w0 = wTab[wOff];
+                for (;;) {
+                    float w1 = wTab[wOff + wStep32];
+                    TinyTap<kRepeat>(dp0, xBase + srcOff, w0, count);
+                    float w2 = wTab[wOff + 2 * wStep32];
+                    TinyTap<kRepeat>(dp1, xBase + srcOff + rowStep32, w1, count);
+                    w1 = wTab[wOff + 3 * wStep32];
+                    TinyTap<kRepeat>(dp2, xBase + srcOff + 2 * rowStep32, w2, count);
+                    TinyTap<kRepeat>(dp3, xBase + srcOff + 3 * rowStep32, w1, count);
+                    wOff += 4 * wStep32;
+                    srcOff += 4 * rowStep32;
+                    ci += 4;
+                    PipeBarrier<PIPE_V>();
+                    if (ci >= cIn_) {
+                        break;
+                    }
+                    w0 = wTab[wOff];
+                }
+                slot += static_cast<int32_t>(cIn_);
+            }
+            for (; ci < cIn_; ++ci) {
+                TinyTap<kRepeat>(accBase + dstOff + static_cast<uint32_t>(slot & bankMask) * bankElems32,
+                    xBase + srcOff, wTab[wOff], count);
+                wOff += wStep32;
+                srcOff += rowStep32;
                 ++slot;
-                if ((slot & (banks_ - 1)) == 0) {
+                if ((slot & bankMask) == 0) {
                     PipeBarrier<PIPE_V>();
                 }
             }
@@ -4256,6 +4784,10 @@ __aicore__ inline void ConvTranspose2DTiny<T>::ComputeTask(int64_t coIdx, int64_
     }
     if ((slot & (banks_ - 1)) != 0) {
         PipeBarrier<PIPE_V>();
+    }
+    if constexpr (!kRepeat) {
+        ResetMask();
+        SetMaskNorm();
     }
     for (int32_t b = 1; b < banks_; ++b) {
         Add(acc, acc, acc[static_cast<int64_t>(b) * bankElems_], static_cast<int32_t>(bankElems_));
